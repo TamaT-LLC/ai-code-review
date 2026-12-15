@@ -4,6 +4,8 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>TamaT AI Code Review Control Plane</title>
+    <link rel="icon" type="image/png" href="/favicon.png" />
+    <link rel="apple-touch-icon" href="/logo.png" />
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
@@ -12,7 +14,9 @@
     <!-- Login View -->
     <main id="login-view" class="login-screen hidden">
       <div class="login-card">
-        <div class="brand-icon">🤖</div>
+        <div class="brand-icon">
+          <img src="/logo.png" alt="TamaT AI Code Review" class="brand-logo-lg" />
+        </div>
         <h1>TamaT AI Code Review</h1>
         <p class="subtitle">
           Claude Opus 5.5（キーレス WIF）× Gemini 4 Neon の自動コードレビュー対象メンバー・導入リポジトリ管理コンソール
@@ -37,7 +41,10 @@
     <div id="app-view" class="app-shell hidden">
       <header class="topbar">
         <div class="topbar-left">
-          <span class="brand-badge">🤖 TamaT AI Review</span>
+          <span class="brand-badge">
+            <img src="/logo.png" alt="" class="brand-logo-sm" />
+            <span>TamaT AI Review</span>
+          </span>
           <span id="org-pill" class="meta-pill"></span>
           <span id="engine-pill" class="meta-pill mono"></span>
           <span id="defaults-pill" class="meta-pill"></span>
