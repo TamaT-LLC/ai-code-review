@@ -195,7 +195,14 @@ function ensureCommitFetched(workspaceRoot: string, sha: string): void {
     return;
   }
   try {
-    execFileSync("git", ["fetch", "--no-tags", "--depth=50", "origin", sha], {
+    const token = (process.env.GITHUB_TOKEN || "").trim();
+    const args: string[] = [];
+    if (token) {
+      const basic = Buffer.from(`x-access-token:${token}`, "utf8").toString("base64");
+      args.push("-c", `http.https://github.com/.extraheader=AUTHORIZATION: basic ${basic}`);
+    }
+    args.push("fetch", "--no-tags", "--depth=50", "origin", sha);
+    execFileSync("git", args, {
       cwd: workspaceRoot,
       stdio: "ignore",
     });
