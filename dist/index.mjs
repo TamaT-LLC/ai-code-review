@@ -949,7 +949,7 @@ var ApiError = class extends Error {
   }
 };
 async function runAnthropicReview(params) {
-  const { apiKey, model, systemPrompt, userPrompt, workspaceRoot, maxToolTurns } = params;
+  const { authHeaders, model, systemPrompt, userPrompt, workspaceRoot, maxToolTurns } = params;
   const tools = [
     ...REPO_TOOL_DEFINITIONS.map((t) => ({
       name: t.name,
@@ -998,8 +998,8 @@ async function runAnthropicReview(params) {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        "x-api-key": apiKey,
-        "anthropic-version": "2023-06-01"
+        "anthropic-version": "2023-06-01",
+        ...authHeaders
       },
       body: JSON.stringify(body)
     });
@@ -1057,6 +1057,124 @@ async function runAnthropicReview(params) {
     messages.push({ role: "user", content: toolResults });
   }
   throw new Error("Anthropic review did not produce a final submit_review payload.");
+}
+
+// src/providers/anthropic-auth.ts
+var DEFAULT_ANTHROPIC_OIDC_AUDIENCE = "https://api.anthropic.com";
+function parseAnthropicAuthFromEnv(env = process.env) {
+  const apiKey = (env.ANTHROPIC_API_KEY || "").trim() || void 0;
+  const organizationId = (env.ANTHROPIC_ORGANIZATION_ID || "").trim();
+  const federationRuleId = (env.ANTHROPIC_FEDERATION_RULE_ID || "").trim();
+  const serviceAccountId = (env.ANTHROPIC_SERVICE_ACCOUNT_ID || "").trim() || void 0;
+  const workspaceId = (env.ANTHROPIC_WORKSPACE_ID || "").trim() || void 0;
+  const audience = (env.ANTHROPIC_OIDC_AUDIENCE || "").trim() || DEFAULT_ANTHROPIC_OIDC_AUDIENCE;
+  const wif = organizationId && federationRuleId ? { organizationId, federationRuleId, serviceAccountId, workspaceId, audience } : void 0;
+  return { apiKey, wif };
+}
+function hasAnthropicAuthConfigured(cfg) {
+  return Boolean(cfg.apiKey || cfg.wif);
+}
+function buildAuthHeaderForToken(token) {
+  if (token.startsWith("sk-ant-oat01-")) {
+    return { authorization: `Bearer ${token}` };
+  }
+  return { "x-api-key": token };
+}
+async function fetchGitHubOidcJwt(params) {
+  const { requestUrl, requestToken, audience, fetchImpl = fetch } = params;
+  const sep = requestUrl.includes("?") ? "&" : "?";
+  const url = `${requestUrl}${sep}audience=${encodeURIComponent(audience)}`;
+  const res = await fetchImpl(url, {
+    method: "GET",
+    headers: {
+      authorization: `Bearer ${requestToken}`,
+      accept: "application/json; api-version=2.0"
+    }
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new ApiError(
+      res.status,
+      `Failed to request GitHub Actions OIDC JWT (HTTP ${res.status}): ${text.slice(0, 400)}`
+    );
+  }
+  const data = await res.json();
+  if (!data.value) {
+    throw new Error("GitHub Actions OIDC endpoint returned an empty JWT value.");
+  }
+  return data.value;
+}
+async function exchangeAnthropicWifToken(params) {
+  const { jwt, wif, fetchImpl = fetch } = params;
+  const payload = {
+    grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+    assertion: jwt,
+    organization_id: wif.organizationId,
+    federation_rule_id: wif.federationRuleId
+  };
+  if (wif.serviceAccountId) {
+    payload.service_account_id = wif.serviceAccountId;
+  }
+  if (wif.workspaceId) {
+    payload.workspace_id = wif.workspaceId;
+  }
+  const res = await fetchImpl("https://api.anthropic.com/v1/oauth/token", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json"
+    },
+    body: JSON.stringify(payload)
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new ApiError(
+      res.status,
+      `Anthropic WIF token exchange failed (HTTP ${res.status}): ${text.slice(0, 500)}`
+    );
+  }
+  const data = await res.json();
+  if (!data.access_token) {
+    throw new Error("Anthropic WIF token exchange returned an empty access_token.");
+  }
+  return data.access_token;
+}
+async function resolveAnthropicAuth(cfg, env = process.env, fetchImpl = fetch) {
+  if (cfg.apiKey) {
+    return {
+      mode: "api-key",
+      headers: buildAuthHeaderForToken(cfg.apiKey)
+    };
+  }
+  if (!cfg.wif) {
+    throw new Error(
+      "Anthropic authentication is not configured (set ANTHROPIC_ORGANIZATION_ID + ANTHROPIC_FEDERATION_RULE_ID for WIF, or ANTHROPIC_API_KEY)."
+    );
+  }
+  const requestUrl = (env.ACTIONS_ID_TOKEN_REQUEST_URL || "").trim();
+  const requestToken = (env.ACTIONS_ID_TOKEN_REQUEST_TOKEN || "").trim();
+  if (!requestUrl || !requestToken) {
+    throw new Error(
+      "GitHub Actions OIDC environment variables (ACTIONS_ID_TOKEN_REQUEST_URL / ACTIONS_ID_TOKEN_REQUEST_TOKEN) are missing. Ensure the workflow grants `permissions: id-token: write`."
+    );
+  }
+  const jwt = await fetchGitHubOidcJwt({
+    requestUrl,
+    requestToken,
+    audience: cfg.wif.audience || DEFAULT_ANTHROPIC_OIDC_AUDIENCE,
+    fetchImpl
+  });
+  const accessToken = await exchangeAnthropicWifToken({
+    jwt,
+    wif: cfg.wif,
+    fetchImpl
+  });
+  if (env.GITHUB_ACTIONS === "true") {
+    console.log(`::add-mask::${accessToken}`);
+  }
+  return {
+    mode: "wif",
+    headers: { authorization: `Bearer ${accessToken}` }
+  };
 }
 
 // src/providers/gemini.ts
@@ -1360,7 +1478,7 @@ async function resolveTriggerContext(ghCfg) {
 async function executeTarget(params) {
   const {
     target,
-    anthropicApiKey,
+    anthropicAuth,
     geminiApiKey,
     systemPrompt,
     userPrompt,
@@ -1368,8 +1486,10 @@ async function executeTarget(params) {
     maxToolTurns
   } = params;
   if (target.provider === "anthropic") {
+    const resolved = await resolveAnthropicAuth(anthropicAuth);
+    console.log(`[ai-review] Authenticated to Anthropic via ${resolved.mode}`);
     return runAnthropicReview({
-      apiKey: anthropicApiKey,
+      authHeaders: resolved.headers,
       model: target.model,
       systemPrompt,
       userPrompt,
@@ -1412,7 +1532,8 @@ async function main() {
       return;
     }
   }
-  const anthropicApiKey = (process.env.ANTHROPIC_API_KEY || "").trim();
+  const anthropicAuth = parseAnthropicAuthFromEnv();
+  const hasAnthropic = hasAnthropicAuthConfigured(anthropicAuth);
   const geminiApiKey = (process.env.GEMINI_API_KEY || "").trim();
   const opusModel = (process.env.AI_REVIEW_OPUS_MODEL || "claude-opus-5-5").trim();
   const neonModel = (process.env.AI_REVIEW_NEON_MODEL || "gemini-4-neon").trim();
@@ -1420,9 +1541,9 @@ async function main() {
   const maxToolTurns = Number.parseInt(process.env.AI_REVIEW_MAX_TOOL_TURNS || "4", 10) || 4;
   const language = (process.env.AI_REVIEW_LANGUAGE || "").trim() || void 0;
   const dryRun = (process.env.AI_REVIEW_DRY_RUN || "").toLowerCase() === "true";
-  if (!dryRun && !anthropicApiKey && !geminiApiKey) {
+  if (!dryRun && !hasAnthropic && !geminiApiKey) {
     console.log(
-      "[ai-review] Neither ANTHROPIC_API_KEY nor GEMINI_API_KEY is set (e.g. fork PR or unconfigured secret); skipping."
+      "[ai-review] Neither Anthropic (WIF or API key) nor GEMINI_API_KEY is configured; skipping."
     );
     return;
   }
@@ -1447,7 +1568,7 @@ async function main() {
   const route = decideModelRoute(trigger, diff, config, {
     opusModel,
     neonModel,
-    hasAnthropicKey: dryRun ? true : Boolean(anthropicApiKey),
+    hasAnthropicKey: dryRun ? true : hasAnthropic,
     hasGeminiKey: dryRun ? true : Boolean(geminiApiKey)
   });
   console.log(
@@ -1484,7 +1605,7 @@ async function main() {
   try {
     runResult = await executeTarget({
       target: route.primary,
-      anthropicApiKey,
+      anthropicAuth,
       geminiApiKey,
       systemPrompt,
       userPrompt,
@@ -1499,7 +1620,7 @@ async function main() {
       );
       const fallbackResult = await executeTarget({
         target: route.fallback,
-        anthropicApiKey,
+        anthropicAuth,
         geminiApiKey,
         systemPrompt,
         userPrompt,

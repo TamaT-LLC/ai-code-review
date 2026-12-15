@@ -17,6 +17,7 @@ CodeRabbit 代替として設計された、低コスト・レート制限ゼロ
   - `critical` / `major` のみをインラインコメント（```` ```suggestion ```` 付き）として投稿し、`minor` は折りたたみに格納
   - 末尾に `🤖 Prompt for AI Agent` とモデル・トークン・推定クレジット消費額を表示
 - **セキュリティ設計**
+  - **Anthropic Workload Identity Federation（OIDC キーレス認証）対応**: 静的な `ANTHROPIC_API_KEY` を保存せず、GitHub Actions の OIDC JWT を短命トークン（`sk-ant-oat01-...`）へ都度交換して認証可能（従来の `ANTHROPIC_API_KEY` とも互換）
   - `pull_request` トリガー限定（Fork PR 自動遮断）、`@ai-review` コメントは `OWNER` / `MEMBER` / `COLLABORATOR` 限定
   - CI エージェントはシェル実行権限を持たず、ワークスペース内に制限された Read-only ツールのみ利用可能
 
@@ -25,6 +26,15 @@ CodeRabbit 代替として設計された、低コスト・レート制限ゼロ
 ```bash
 ./scripts/install-to-repo.sh TamaT-LLC/your-repo --local-path /path/to/your-repo
 ```
+
+### Anthropic ID 連携（WIF / キーレス認証）の設定項目
+
+GitHub リポジトリ（または Organization）の **Actions Variables** に以下を設定すると、静的 `ANTHROPIC_API_KEY` なしで認証されます（ワークフローに `permissions: id-token: write` が必要）。
+
+- `ANTHROPIC_ORGANIZATION_ID`（組織 UUID）
+- `ANTHROPIC_FEDERATION_RULE_ID`（`fdrl_...`）
+- `ANTHROPIC_SERVICE_ACCOUNT_ID`（`svac_...`・任意）
+- `ANTHROPIC_WORKSPACE_ID`（`wrkspc_...`・ルールが複数ワークスペースに跨る場合）
 
 ## PR コメントコマンド
 

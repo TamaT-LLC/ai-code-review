@@ -2,8 +2,11 @@
 set -euo pipefail
 
 # One-command installer for TamaT-LLC/ai-code-review into any GitHub repository.
+# Supports keyless Anthropic Workload Identity Federation (WIF / OIDC) via GitHub Variables
+# as well as static API keys via GitHub Secrets.
+#
 # Usage:
-#   ./scripts/install-to-repo.sh TamaT-LLC/anyprojects [--local-path /path/to/clone] [--action-ref TamaT-LLC/ai-code-review@v1]
+#   ./scripts/install-to-repo.sh TamaT-LLC/anyprojects [--local-path /path/to/clone] [--action-ref TamaT-LLC/ai-code-review@v1] [--skip-secrets]
 
 if [[ $# -lt 1 ]]; then
   echo "Usage: $0 <owner/repo> [--local-path <dir>] [--action-ref <owner/repo@ref>] [--skip-secrets]" >&2
@@ -14,7 +17,7 @@ TARGET_REPO="$1"
 shift
 
 LOCAL_PATH=""
-ACTION_REF="TamaT-LLC/ai-code-review@main"
+ACTION_REF="TamaT-LLC/ai-code-review@v1"
 SKIP_SECRETS="false"
 
 while [[ $# -gt 0 ]]; do
@@ -39,29 +42,63 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ "$SKIP_SECRETS" != "true" ]]; then
-  echo "🔐 Configuring GitHub Actions secrets on ${TARGET_REPO}..."
+  echo "🔐 Configuring Anthropic WIF (Variables) and/or API keys (Secrets) on ${TARGET_REPO}..."
 
-  if [[ -n "${ANTHROPIC_API_KEY:-}" ]]; then
-    printf "%s" "$ANTHROPIC_API_KEY" | gh secret set ANTHROPIC_API_KEY -R "$TARGET_REPO"
-    echo "  ✓ Set ANTHROPIC_API_KEY from environment"
+  # 1. Anthropic Keyless WIF (preferred: stored as non-secret GitHub Actions Variables)
+  if [[ -n "${ANTHROPIC_ORGANIZATION_ID:-}" ]]; then
+    gh variable set ANTHROPIC_ORGANIZATION_ID --body "$ANTHROPIC_ORGANIZATION_ID" -R "$TARGET_REPO"
+    echo "  ✓ Set variable ANTHROPIC_ORGANIZATION_ID"
   else
-    read -r -s -p "  ANTHROPIC_API_KEY (Claude Ultra $200/mo credit; leave blank to skip): " INPUT_ANTHROPIC
-    echo ""
-    if [[ -n "$INPUT_ANTHROPIC" ]]; then
-      printf "%s" "$INPUT_ANTHROPIC" | gh secret set ANTHROPIC_API_KEY -R "$TARGET_REPO"
-      echo "  ✓ Set ANTHROPIC_API_KEY"
+    read -r -p "  ANTHROPIC_ORGANIZATION_ID (UUID for keyless WIF; blank to skip): " INPUT_ORG
+    if [[ -n "$INPUT_ORG" ]]; then
+      gh variable set ANTHROPIC_ORGANIZATION_ID --body "$INPUT_ORG" -R "$TARGET_REPO"
+      echo "  ✓ Set variable ANTHROPIC_ORGANIZATION_ID"
     fi
   fi
 
+  if [[ -n "${ANTHROPIC_FEDERATION_RULE_ID:-}" ]]; then
+    gh variable set ANTHROPIC_FEDERATION_RULE_ID --body "$ANTHROPIC_FEDERATION_RULE_ID" -R "$TARGET_REPO"
+    echo "  ✓ Set variable ANTHROPIC_FEDERATION_RULE_ID"
+  else
+    read -r -p "  ANTHROPIC_FEDERATION_RULE_ID (fdrl_... for keyless WIF; blank to skip): " INPUT_RULE
+    if [[ -n "$INPUT_RULE" ]]; then
+      gh variable set ANTHROPIC_FEDERATION_RULE_ID --body "$INPUT_RULE" -R "$TARGET_REPO"
+      echo "  ✓ Set variable ANTHROPIC_FEDERATION_RULE_ID"
+    fi
+  fi
+
+  if [[ -n "${ANTHROPIC_SERVICE_ACCOUNT_ID:-}" ]]; then
+    gh variable set ANTHROPIC_SERVICE_ACCOUNT_ID --body "$ANTHROPIC_SERVICE_ACCOUNT_ID" -R "$TARGET_REPO"
+    echo "  ✓ Set variable ANTHROPIC_SERVICE_ACCOUNT_ID"
+  else
+    read -r -p "  ANTHROPIC_SERVICE_ACCOUNT_ID (svac_... optional; blank to skip): " INPUT_SVAC
+    if [[ -n "$INPUT_SVAC" ]]; then
+      gh variable set ANTHROPIC_SERVICE_ACCOUNT_ID --body "$INPUT_SVAC" -R "$TARGET_REPO"
+      echo "  ✓ Set variable ANTHROPIC_SERVICE_ACCOUNT_ID"
+    fi
+  fi
+
+  if [[ -n "${ANTHROPIC_WORKSPACE_ID:-}" ]]; then
+    gh variable set ANTHROPIC_WORKSPACE_ID --body "$ANTHROPIC_WORKSPACE_ID" -R "$TARGET_REPO"
+    echo "  ✓ Set variable ANTHROPIC_WORKSPACE_ID"
+  fi
+
+  # 2. Optional static ANTHROPIC_API_KEY fallback (only if WIF was not configured)
+  if [[ -n "${ANTHROPIC_API_KEY:-}" ]]; then
+    printf "%s" "$ANTHROPIC_API_KEY" | gh secret set ANTHROPIC_API_KEY -R "$TARGET_REPO"
+    echo "  ✓ Set secret ANTHROPIC_API_KEY from environment"
+  fi
+
+  # 3. Gemini API key (Google AI Ultra $100/mo credit)
   if [[ -n "${GEMINI_API_KEY:-}" ]]; then
     printf "%s" "$GEMINI_API_KEY" | gh secret set GEMINI_API_KEY -R "$TARGET_REPO"
-    echo "  ✓ Set GEMINI_API_KEY from environment"
+    echo "  ✓ Set secret GEMINI_API_KEY from environment"
   else
-    read -r -s -p "  GEMINI_API_KEY (Google AI Ultra $100/mo credit; leave blank to skip): " INPUT_GEMINI
+    read -r -s -p "  GEMINI_API_KEY (Google AI Ultra $100/mo credit; blank to skip): " INPUT_GEMINI
     echo ""
     if [[ -n "$INPUT_GEMINI" ]]; then
       printf "%s" "$INPUT_GEMINI" | gh secret set GEMINI_API_KEY -R "$TARGET_REPO"
-      echo "  ✓ Set GEMINI_API_KEY"
+      echo "  ✓ Set secret GEMINI_API_KEY"
     fi
   fi
 fi
@@ -78,6 +115,7 @@ on:
 permissions:
   contents: read
   pull-requests: write
+  id-token: write
 
 concurrency:
   group: ai-review-\${{ github.event.pull_request.number || github.event.issue.number }}
@@ -108,6 +146,10 @@ jobs:
         uses: ${ACTION_REF}
         with:
           github_token: \${{ secrets.GITHUB_TOKEN }}
+          anthropic_organization_id: \${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+          anthropic_federation_rule_id: \${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          anthropic_service_account_id: \${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          anthropic_workspace_id: \${{ vars.ANTHROPIC_WORKSPACE_ID }}
           anthropic_api_key: \${{ secrets.ANTHROPIC_API_KEY }}
           gemini_api_key: \${{ secrets.GEMINI_API_KEY }}
 EOF

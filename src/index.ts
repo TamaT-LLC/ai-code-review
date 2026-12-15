@@ -10,6 +10,12 @@ import {
 } from "./github-publisher.ts";
 import { buildSystemPrompt, buildUserPrompt } from "./prompt.ts";
 import { runAnthropicReview } from "./providers/anthropic.ts";
+import {
+  hasAnthropicAuthConfigured,
+  parseAnthropicAuthFromEnv,
+  resolveAnthropicAuth,
+  type AnthropicAuthConfig,
+} from "./providers/anthropic-auth.ts";
 import { runGeminiReview } from "./providers/gemini.ts";
 import { decideModelRoute, isFallbackEligibleError, parseCommentCommand } from "./router.ts";
 import type { ProviderRunResult, RouteTarget, TriggerContext } from "./types.ts";
@@ -122,7 +128,7 @@ async function resolveTriggerContext(
 
 async function executeTarget(params: {
   target: RouteTarget;
-  anthropicApiKey: string;
+  anthropicAuth: AnthropicAuthConfig;
   geminiApiKey: string;
   systemPrompt: string;
   userPrompt: string;
@@ -131,7 +137,7 @@ async function executeTarget(params: {
 }): Promise<ProviderRunResult> {
   const {
     target,
-    anthropicApiKey,
+    anthropicAuth,
     geminiApiKey,
     systemPrompt,
     userPrompt,
@@ -140,8 +146,10 @@ async function executeTarget(params: {
   } = params;
 
   if (target.provider === "anthropic") {
+    const resolved = await resolveAnthropicAuth(anthropicAuth);
+    console.log(`[ai-review] Authenticated to Anthropic via ${resolved.mode}`);
     return runAnthropicReview({
-      apiKey: anthropicApiKey,
+      authHeaders: resolved.headers,
       model: target.model,
       systemPrompt,
       userPrompt,
@@ -193,7 +201,8 @@ async function main() {
     }
   }
 
-  const anthropicApiKey = (process.env.ANTHROPIC_API_KEY || "").trim();
+  const anthropicAuth = parseAnthropicAuthFromEnv();
+  const hasAnthropic = hasAnthropicAuthConfigured(anthropicAuth);
   const geminiApiKey = (process.env.GEMINI_API_KEY || "").trim();
   const opusModel = (process.env.AI_REVIEW_OPUS_MODEL || "claude-opus-5-5").trim();
   const neonModel = (process.env.AI_REVIEW_NEON_MODEL || "gemini-4-neon").trim();
@@ -202,9 +211,9 @@ async function main() {
   const language = (process.env.AI_REVIEW_LANGUAGE || "").trim() || undefined;
   const dryRun = (process.env.AI_REVIEW_DRY_RUN || "").toLowerCase() === "true";
 
-  if (!dryRun && !anthropicApiKey && !geminiApiKey) {
+  if (!dryRun && !hasAnthropic && !geminiApiKey) {
     console.log(
-      "[ai-review] Neither ANTHROPIC_API_KEY nor GEMINI_API_KEY is set (e.g. fork PR or unconfigured secret); skipping."
+      "[ai-review] Neither Anthropic (WIF or API key) nor GEMINI_API_KEY is configured; skipping."
     );
     return;
   }
@@ -238,7 +247,7 @@ async function main() {
   const route = decideModelRoute(trigger, diff, config, {
     opusModel,
     neonModel,
-    hasAnthropicKey: dryRun ? true : Boolean(anthropicApiKey),
+    hasAnthropicKey: dryRun ? true : hasAnthropic,
     hasGeminiKey: dryRun ? true : Boolean(geminiApiKey),
   });
 
@@ -279,7 +288,7 @@ async function main() {
   try {
     runResult = await executeTarget({
       target: route.primary,
-      anthropicApiKey,
+      anthropicAuth,
       geminiApiKey,
       systemPrompt,
       userPrompt,
@@ -294,7 +303,7 @@ async function main() {
       );
       const fallbackResult = await executeTarget({
         target: route.fallback,
-        anthropicApiKey,
+        anthropicAuth,
         geminiApiKey,
         systemPrompt,
         userPrompt,

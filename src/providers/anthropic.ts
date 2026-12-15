@@ -42,14 +42,14 @@ export class ApiError extends Error {
 }
 
 export async function runAnthropicReview(params: {
-  apiKey: string;
+  authHeaders: Record<string, string>;
   model: string;
   systemPrompt: string;
   userPrompt: string;
   workspaceRoot: string;
   maxToolTurns: number;
 }): Promise<ProviderRunResult> {
-  const { apiKey, model, systemPrompt, userPrompt, workspaceRoot, maxToolTurns } = params;
+  const { authHeaders, model, systemPrompt, userPrompt, workspaceRoot, maxToolTurns } = params;
 
   const tools = [
     ...REPO_TOOL_DEFINITIONS.map((t) => ({
@@ -108,8 +108,8 @@ export async function runAnthropicReview(params: {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        "x-api-key": apiKey,
         "anthropic-version": "2023-06-01",
+        ...authHeaders,
       },
       body: JSON.stringify(body),
     });
