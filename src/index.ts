@@ -9,6 +9,7 @@ import {
   type GitHubClientConfig,
 } from "./github-publisher.ts";
 import { buildSystemPrompt, buildUserPrompt } from "./prompt.ts";
+import { isAuthorAllowedForAutoReview, isRepoAutoReviewEnabled } from "./policy.ts";
 import { runAnthropicReview } from "./providers/anthropic.ts";
 import {
   hasAnthropicAuthConfigured,
@@ -189,14 +190,25 @@ async function main() {
     return;
   }
 
-  // Skip Draft & Bot PRs unless manually triggered via @ai-review comment
+  // Skip Draft, Bot, Paused Repo, or Filtered Author PRs on automatic triggers
+  // (Manual `@ai-review` comments from Org members remain active even when auto-review is paused)
   if (trigger.eventName === "pull_request") {
+    if (!isRepoAutoReviewEnabled(process.env.AI_REVIEW_ENABLED)) {
+      console.log("[ai-review] Auto-review is paused (AI_REVIEW_ENABLED=false); skipping.");
+      return;
+    }
     if (trigger.isDraft) {
       console.log("[ai-review] Draft PR; skipping until ready_for_review.");
       return;
     }
     if (isBotLogin(trigger.prAuthor)) {
       console.log(`[ai-review] Bot PR (${trigger.prAuthor}); skipping.`);
+      return;
+    }
+    if (!isAuthorAllowedForAutoReview(trigger.prAuthor, process.env.AI_REVIEW_ALLOWED_AUTHORS)) {
+      console.log(
+        `[ai-review] PR author '${trigger.prAuthor}' is not included in AI_REVIEW_ALLOWED_AUTHORS ('${process.env.AI_REVIEW_ALLOWED_AUTHORS ?? ""}'); skipping automatic review.`
+      );
       return;
     }
   }

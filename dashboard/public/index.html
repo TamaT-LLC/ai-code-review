@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>TamaT AI Code Review Control Plane</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+    <!-- Login View -->
+    <main id="login-view" class="login-screen hidden">
+      <div class="login-card">
+        <div class="brand-icon">🤖</div>
+        <h1>TamaT AI Code Review</h1>
+        <p class="subtitle">
+          Claude Opus 5.5（キーレス WIF）× Gemini 4 Neon の自動コードレビュー対象メンバー・導入リポジトリ管理コンソール
+        </p>
+        <div id="oauth-warning" class="alert-box hidden">
+          Worker に GitHub OAuth シークレット（<code>GITHUB_CLIENT_ID</code> /
+          <code>GITHUB_CLIENT_SECRET</code> / <code>SESSION_SECRET</code>）が未設定です。
+        </div>
+        <a id="login-btn" href="/auth/login" class="btn btn-primary btn-lg">
+          GitHub でサインイン（TamaT-LLC メンバー専用）
+        </a>
+      </div>
+    </main>
+
+    <!-- Loading View -->
+    <div id="loading-view" class="loading-screen">
+      <div class="spinner"></div>
+      <p>GitHub Organization 情報を読み込み中...</p>
+    </div>
+
+    <!-- Dashboard View -->
+    <div id="app-view" class="app-shell hidden">
+      <header class="topbar">
+        <div class="topbar-left">
+          <span class="brand-badge">🤖 TamaT AI Review</span>
+          <span id="org-pill" class="meta-pill"></span>
+          <span id="engine-pill" class="meta-pill mono"></span>
+          <span id="defaults-pill" class="meta-pill"></span>
+        </div>
+        <div class="topbar-right">
+          <div class="user-chip">
+            <img id="user-avatar" src="" alt="" class="avatar-sm" />
+            <span id="user-login"></span>
+            <span id="user-role" class="role-tag"></span>
+          </div>
+          <button id="logout-btn" type="button" class="btn btn-ghost btn-sm">ログアウト</button>
+        </div>
+      </header>
+
+      <main class="container">
+        <!-- KPI Summary -->
+        <section class="kpi-grid">
+          <div class="kpi-card">
+            <span class="kpi-label">稼働中リポジトリ</span>
+            <strong id="kpi-active" class="kpi-value text-emerald">-</strong>
+            <span id="kpi-scanned" class="kpi-sub">スキャン中...</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">導入 / 更新 PR オープン中</span>
+            <strong id="kpi-pending" class="kpi-value text-amber">-</strong>
+            <span class="kpi-sub">ワンクリックでマージ可能</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">一時停止中</span>
+            <strong id="kpi-paused" class="kpi-value text-muted">-</strong>
+            <span class="kpi-sub">コミット不要で1秒再開</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">自動レビュー対象者</span>
+            <strong id="kpi-authors" class="kpi-value text-accent">-</strong>
+            <span class="kpi-sub">@ai-review 手動実行は全員可</span>
+          </div>
+        </section>
+
+        <!-- Section 1: Review Target Authors -->
+        <section class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>1. レビュー対象に含めるメンバー</h2>
+              <p class="panel-desc">
+                選択したメンバーが作成した PR のみ自動レビューを実行します（<code>AI_REVIEW_ALLOWED_AUTHORS</code> Variable でコミット不要・1秒反映）。
+              </p>
+            </div>
+            <div class="panel-actions">
+              <div class="segmented" role="group" aria-label="対象モード">
+                <button id="mode-all-btn" type="button" class="seg-btn active">
+                  全員を対象 (*)
+                </button>
+                <button id="mode-selected-btn" type="button" class="seg-btn">
+                  選択した人のみ
+                </button>
+              </div>
+              <button id="sync-authors-btn" type="button" class="btn btn-primary">
+                導入済みリポジトリへ一括反映
+              </button>
+            </div>
+          </div>
+
+          <div id="people-container" class="people-wrap">
+            <div id="people-grid" class="people-grid"></div>
+            <form id="add-person-form" class="add-person-form">
+              <input
+                id="add-person-input"
+                type="text"
+                placeholder="GitHub ユーザー名を追加 (例: external-dev)"
+                autocomplete="off"
+              />
+              <button type="submit" class="btn btn-secondary btn-sm">＋ 追加</button>
+            </form>
+          </div>
+        </section>
+
+        <!-- Section 2: Repository Management -->
+        <section class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>2. 導入するリポジトリ管理</h2>
+              <p class="panel-desc">
+                初回導入時は WIF Variables と暗号化済み <code>GEMINI_API_KEY</code> を自動セットした上で導入 PR を作成します。導入後の ON / 一時停止はスイッチで即時切り替わります。
+              </p>
+            </div>
+            <div class="panel-actions">
+              <button id="scan-all-btn" type="button" class="btn btn-secondary btn-sm">
+                全件ステータス取得
+              </button>
+              <button id="bulk-install-btn" type="button" class="btn btn-primary btn-sm hidden">
+                選択したリポに一括導入PR作成
+              </button>
+            </div>
+          </div>
+
+          <div class="toolbar">
+            <input
+              id="repo-search"
+              type="search"
+              class="search-input"
+              placeholder="リポジトリ名・説明で検索 (例: anyprojects, chintai, Nagi...)"
+            />
+            <div id="filter-tabs" class="filter-tabs">
+              <button type="button" data-filter="all" class="tab-btn active">すべて</button>
+              <button type="button" data-filter="active" class="tab-btn">稼働中</button>
+              <button type="button" data-filter="pending" class="tab-btn">導入PR中</button>
+              <button type="button" data-filter="outdated" class="tab-btn">更新あり</button>
+              <button type="button" data-filter="paused" class="tab-btn">一時停止</button>
+              <button type="button" data-filter="uninstalled" class="tab-btn">未導入</button>
+            </div>
+            <label class="checkbox-label">
+              <input id="hide-archived" type="checkbox" checked />
+              アーカイブを非表示
+            </label>
+          </div>
+
+          <div class="table-wrap">
+            <table class="repo-table">
+              <thead>
+                <tr>
+                  <th class="col-check">
+                    <input id="select-all-repos" type="checkbox" title="表示中の未導入リポを選択" />
+                  </th>
+                  <th>リポジトリ</th>
+                  <th>ステータス</th>
+                  <th>認証 / 設定</th>
+                  <th>対象メンバー</th>
+                  <th class="col-actions">操作</th>
+                </tr>
+              </thead>
+              <tbody id="repo-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Per-repo author override modal -->
+    <div id="repo-modal" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <h3 id="modal-title">リポジトリ別メンバー設定</h3>
+        <p class="panel-desc">
+          このリポジトリだけの対象ユーザーを上書きできます（<code>*</code> で全員、カンマ区切りで個別指定）。
+        </p>
+        <input id="modal-authors-input" type="text" class="search-input" placeholder="* または TakehiroT,Fuelda" />
+        <div class="modal-quick-picks" id="modal-quick-picks"></div>
+        <div class="modal-footer">
+          <button id="modal-cancel" type="button" class="btn btn-ghost">キャンセル</button>
+          <button id="modal-save" type="button" class="btn btn-primary">このリポジトリに反映</button>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

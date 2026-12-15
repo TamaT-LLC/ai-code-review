@@ -1,4 +1,9 @@
 node_modules/
+dashboard/node_modules/
+dashboard/.wrangler/
+dashboard/.dev.vars
+.wrangler/
+.dev.vars
 .env
 .env.*
 *.log

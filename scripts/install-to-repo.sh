@@ -176,6 +176,8 @@ jobs:
           anthropic_workspace_id: \${{ vars.ANTHROPIC_WORKSPACE_ID }}
           anthropic_api_key: \${{ secrets.ANTHROPIC_API_KEY }}
           gemini_api_key: \${{ secrets.GEMINI_API_KEY }}
+          enabled: \${{ vars.AI_REVIEW_ENABLED }}
+          allowed_authors: \${{ vars.AI_REVIEW_ALLOWED_AUTHORS }}
 EOF
 )
 

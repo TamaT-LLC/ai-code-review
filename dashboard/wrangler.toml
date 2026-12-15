@@ -1,0 +1,21 @@
+name = "tamat-ai-review-dashboard"
+main = "src/worker.ts"
+compatibility_date = "2025-02-04"
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+
+[vars]
+ALLOWED_GITHUB_ORG = "TamaT-LLC"
+ACTION_REPO = "TamaT-LLC/ai-code-review"
+
+# Required secrets (configure via `npx wrangler secret put <NAME>`, NEVER commit secrets here):
+# - GITHUB_CLIENT_ID
+# - GITHUB_CLIENT_SECRET
+# - SESSION_SECRET
+# - DEFAULT_GEMINI_API_KEY
+# - DEFAULT_ANTHROPIC_ORG_ID
+# - DEFAULT_ANTHROPIC_FEDERATION_RULE_ID
+# - DEFAULT_ANTHROPIC_SERVICE_ACCOUNT_ID
+# - DEFAULT_ANTHROPIC_WORKSPACE_ID

@@ -787,6 +787,34 @@ function estimateCostUsd(provider, model, inputTokens, cachedInputTokens, output
   };
 }
 
+// src/policy.ts
+function isRepoAutoReviewEnabled(rawValue) {
+  const normalized = (rawValue ?? "").trim().toLowerCase();
+  if (!normalized) return true;
+  return !["false", "0", "off", "no", "paused", "disabled"].includes(normalized);
+}
+function isAuthorAllowedForAutoReview(prAuthor, rawAllowedAuthors) {
+  const raw = (rawAllowedAuthors ?? "").trim();
+  if (!raw || raw === "*" || raw.toLowerCase() === "all") {
+    return true;
+  }
+  if (raw.toLowerCase() === "none" || raw === "-") {
+    return false;
+  }
+  const tokens = raw.split(/[,\s]+/).map((s) => s.trim()).filter(Boolean);
+  if (tokens.length === 0) return true;
+  const authorLower = prAuthor.trim().toLowerCase();
+  const allNegated = tokens.every((t) => t.startsWith("!"));
+  if (allNegated) {
+    const denied = new Set(tokens.map((t) => t.slice(1).toLowerCase()).filter(Boolean));
+    return !denied.has(authorLower);
+  }
+  const allowed = new Set(
+    tokens.filter((t) => !t.startsWith("!")).map((t) => t.replace(/^@/, "").toLowerCase()).filter(Boolean)
+  );
+  return allowed.has(authorLower);
+}
+
 // src/tools.ts
 import { execFileSync as execFileSync2 } from "node:child_process";
 import fs2 from "node:fs";
@@ -1523,12 +1551,22 @@ async function main() {
     return;
   }
   if (trigger.eventName === "pull_request") {
+    if (!isRepoAutoReviewEnabled(process.env.AI_REVIEW_ENABLED)) {
+      console.log("[ai-review] Auto-review is paused (AI_REVIEW_ENABLED=false); skipping.");
+      return;
+    }
     if (trigger.isDraft) {
       console.log("[ai-review] Draft PR; skipping until ready_for_review.");
       return;
     }
     if (isBotLogin(trigger.prAuthor)) {
       console.log(`[ai-review] Bot PR (${trigger.prAuthor}); skipping.`);
+      return;
+    }
+    if (!isAuthorAllowedForAutoReview(trigger.prAuthor, process.env.AI_REVIEW_ALLOWED_AUTHORS)) {
+      console.log(
+        `[ai-review] PR author '${trigger.prAuthor}' is not included in AI_REVIEW_ALLOWED_AUTHORS ('${process.env.AI_REVIEW_ALLOWED_AUTHORS ?? ""}'); skipping automatic review.`
+      );
       return;
     }
   }

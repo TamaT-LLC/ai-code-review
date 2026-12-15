@@ -57,6 +57,14 @@ inputs:
     description: "Output language for review comments"
     required: false
     default: "ja-JP"
+  enabled:
+    description: "Enable automatic PR reviews ('true' or 'false'; controlled via vars.AI_REVIEW_ENABLED)"
+    required: false
+    default: "true"
+  allowed_authors:
+    description: "Comma-separated GitHub usernames eligible for automatic PR review ('*' or empty for all, 'none' for none; controlled via vars.AI_REVIEW_ALLOWED_AUTHORS)"
+    required: false
+    default: ""
   dry_run:
     description: "Run routing and diff extraction without calling external APIs or posting to GitHub"
     required: false
@@ -86,5 +94,7 @@ runs:
         AI_REVIEW_LARGE_PR_THRESHOLD: ${{ inputs.large_pr_threshold }}
         AI_REVIEW_MAX_TOOL_TURNS: ${{ inputs.max_tool_turns }}
         AI_REVIEW_LANGUAGE: ${{ inputs.review_language }}
+        AI_REVIEW_ENABLED: ${{ inputs.enabled }}
+        AI_REVIEW_ALLOWED_AUTHORS: ${{ inputs.allowed_authors }}
         AI_REVIEW_DRY_RUN: ${{ inputs.dry_run }}
       run: node "${{ github.action_path }}/dist/index.mjs"
