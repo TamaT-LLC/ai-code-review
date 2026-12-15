@@ -36,6 +36,7 @@ export interface Env {
 const SESSION_COOKIE = "tamat_ai_review_sess";
 const OAUTH_STATE_COOKIE = "tamat_oauth_state";
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const REQUIRED_SESSION_VERSION = 2; // v2 enforces `repo workflow read:org` OAuth scopes
 
 function jsonResponse(body: unknown, status = 200, extraHeaders?: HeadersInit): Response {
   return new Response(JSON.stringify(body), {
@@ -107,7 +108,9 @@ async function authenticateRequest(
   const cookies = parseCookies(request.headers.get("cookie"));
   const raw = cookies[SESSION_COOKIE];
   if (!raw) return null;
-  return decryptSessionCookie(raw, env.SESSION_SECRET);
+  const sess = await decryptSessionCookie(raw, env.SESSION_SECRET);
+  if (!sess || sess.v !== REQUIRED_SESSION_VERSION) return null;
+  return sess;
 }
 
 function verifyCsrfHeader(request: Request): boolean {
@@ -138,7 +141,7 @@ export default {
         const authorizeUrl = new URL("https://github.com/login/oauth/authorize");
         authorizeUrl.searchParams.set("client_id", env.GITHUB_CLIENT_ID);
         authorizeUrl.searchParams.set("redirect_uri", redirectUri);
-        authorizeUrl.searchParams.set("scope", "repo read:org");
+        authorizeUrl.searchParams.set("scope", "repo workflow read:org");
         authorizeUrl.searchParams.set("state", state);
 
         return new Response(null, {
@@ -193,6 +196,7 @@ export default {
         }
 
         const sessionPayload: SessionData = {
+          v: REQUIRED_SESSION_VERSION,
           token: tokenJson.access_token,
           login: member.login,
           name: member.name,

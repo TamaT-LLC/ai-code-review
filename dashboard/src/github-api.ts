@@ -537,31 +537,43 @@ export async function provisionRepoInstallPr(params: {
     `/repos/${owner}/${repo}/git/commits/${baseCommitSha}`
   );
 
-  const { data: newTree } = await ghFetch<{ sha: string }>(
-    token,
-    `/repos/${owner}/${repo}/git/trees`,
-    {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        base_tree: baseCommit.tree.sha,
-        tree: [
-          {
-            path: ".github/workflows/ai-review.yml",
-            mode: "100644",
-            type: "blob",
-            content: desiredWorkflow,
-          },
-          {
-            path: ".coderabbit.yaml",
-            mode: "100644",
-            type: "blob",
-            content: desiredCodeRabbit,
-          },
-        ],
-      }),
+  let newTree: { sha: string };
+  try {
+    const res = await ghFetch<{ sha: string }>(
+      token,
+      `/repos/${owner}/${repo}/git/trees`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          base_tree: baseCommit.tree.sha,
+          tree: [
+            {
+              path: ".github/workflows/ai-review.yml",
+              mode: "100644",
+              type: "blob",
+              content: desiredWorkflow,
+            },
+            {
+              path: ".coderabbit.yaml",
+              mode: "100644",
+              type: "blob",
+              content: desiredCodeRabbit,
+            },
+          ],
+        }),
+      }
+    );
+    newTree = res.data;
+  } catch (err) {
+    if (err instanceof GitHubApiError && err.status === 404) {
+      throw new GitHubApiError(
+        403,
+        "GitHub トークンに workflow 権限（または対象リポへの書き込み権限）がありません。一度再ログインして workflow スコープを承認してください。"
+      );
     }
-  );
+    throw err;
+  }
 
   const isUpgrade = Boolean(existingWorkflow);
   const commitMessage = isUpgrade

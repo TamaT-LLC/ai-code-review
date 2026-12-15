@@ -2,6 +2,7 @@ import blakejs from "blakejs";
 import nacl from "tweetnacl";
 
 export interface SessionData {
+  v?: number;
   token: string;
   login: string;
   name: string;
