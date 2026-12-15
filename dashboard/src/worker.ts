@@ -375,6 +375,7 @@ export default {
           const body = (await request.json().catch(() => ({}))) as {
             allowedAuthors?: string;
             customGeminiApiKey?: string;
+            preferDirectCommit?: boolean;
           };
           const latestSha = await fetchLatestEngineSha(sess.token, actionRepo);
 
@@ -394,6 +395,7 @@ export default {
               geminiApiKey: storedGeminiKey,
             },
             customGeminiApiKey: body.customGeminiApiKey,
+            preferDirectCommit: body.preferDirectCommit ?? true,
           });
 
           const status = await inspectSingleRepo({
@@ -405,6 +407,38 @@ export default {
           });
 
           return jsonResponse({ ...res, status });
+        }
+
+        // POST /api/repos/bulk-merge
+        if (url.pathname === "/api/repos/bulk-merge" && request.method === "POST") {
+          const body = (await request.json().catch(() => ({}))) as {
+            targets?: Array<{ repo: string; prNumber: number }>;
+          };
+          const targets = Array.isArray(body.targets) ? body.targets.slice(0, 60) : [];
+          const latestSha = await fetchLatestEngineSha(sess.token, actionRepo);
+
+          const results = await runWithConcurrency(targets, 4, async (item) => {
+            try {
+              await mergeInstallPr({
+                token: sess.token,
+                owner: org,
+                repo: item.repo,
+                prNumber: Number(item.prNumber),
+              });
+              const status = await inspectSingleRepo({
+                token: sess.token,
+                owner: org,
+                repo: item.repo,
+                actionRepo,
+                latestSha,
+              });
+              return { repo: item.repo, ok: true, status };
+            } catch (err) {
+              return { repo: item.repo, ok: false, error: (err as Error).message };
+            }
+          });
+
+          return jsonResponse({ results });
         }
 
         // POST /api/repos/:repo/merge-pr

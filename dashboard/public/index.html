@@ -141,15 +141,18 @@
             <div>
               <h2>2. 導入するリポジトリ管理</h2>
               <p class="panel-desc">
-                初回導入時は WIF Variables と暗号化済み <code>GEMINI_API_KEY</code> を自動セットした上で導入 PR を作成します。導入後の ON / 一時停止はスイッチで即時切り替わります。
+                標準で <code>@v1</code> タグ自動追従方式で導入されるため、エンジン更新時の各リポジトリでの PR ローテーションは不要です。ブランチ保護のないリポジトリはワンクリックで即時有効化され、保護ブランチのみ自動で導入 PR を作成します。
               </p>
             </div>
             <div class="panel-actions">
               <button id="scan-all-btn" type="button" class="btn btn-secondary btn-sm">
                 全件ステータス取得
               </button>
+              <button id="bulk-merge-btn" type="button" class="btn btn-emerald btn-sm hidden">
+                ⚡ オープン中の導入PRを一括マージ
+              </button>
               <button id="bulk-install-btn" type="button" class="btn btn-primary btn-sm hidden">
-                選択したリポに一括導入PR作成
+                ⚡ 選択したリポを一括導入 / @v1切替
               </button>
             </div>
           </div>

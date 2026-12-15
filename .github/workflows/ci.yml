@@ -5,12 +5,13 @@ on:
     branches: [main]
   pull_request:
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   check:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
@@ -30,3 +31,19 @@ jobs:
       - name: Check and test Cloudflare Workers dashboard
         working-directory: dashboard
         run: pnpm install --frozen-lockfile && pnpm typecheck && pnpm test
+
+  sync-v1-tag:
+    name: Auto-sync v1 tag on main push
+    needs: check
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Fast-forward v1 floating tag to main HEAD
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f v1 "${GITHUB_SHA}"
+          git push -f origin refs/tags/v1

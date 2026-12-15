@@ -962,7 +962,11 @@ ${numbered}`;
       const pattern = String(args.pattern ?? "").trim();
       if (!pattern) return "Error: 'pattern' is required.";
       const pathPrefix = args.path_prefix ? String(args.path_prefix).trim() : "";
+      const useTreeRef = Boolean(treeRef && /^[0-9a-f]{40}$/i.test(treeRef));
       const grepArgs = ["grep", "-n", "-I", "--max-count=20", "-F", "-e", pattern];
+      if (useTreeRef) {
+        grepArgs.push(treeRef);
+      }
       if (pathPrefix) {
         resolveSafeRepoPath(workspaceRoot, pathPrefix);
         grepArgs.push("--", pathPrefix);
@@ -975,7 +979,8 @@ ${numbered}`;
           encoding: "utf8",
           maxBuffer: 4 * 1024 * 1024
         });
-        const lines = out.split(/\r?\n/).filter((l) => l.length > 0).filter((l) => {
+        const treePrefix = useTreeRef ? `${treeRef}:` : "";
+        const lines = out.split(/\r?\n/).filter((l) => l.length > 0).map((l) => treePrefix && l.startsWith(treePrefix) ? l.slice(treePrefix.length) : l).filter((l) => {
           const filePart = l.split(":")[0] ?? "";
           return !BLOCKED_PATH_PATTERNS.some((re) => re.test(filePart));
         });
@@ -993,6 +998,28 @@ ${numbered}`;
     if (name === "list_repo_files") {
       const dir = String(args.directory ?? ".");
       const safeDir = resolveSafeRepoPath(workspaceRoot, dir);
+      const useTreeRef = Boolean(treeRef && /^[0-9a-f]{40}$/i.test(treeRef));
+      if (useTreeRef) {
+        const cleanedDir = dir.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+        const treeSpec = !cleanedDir || cleanedDir === "." ? treeRef : `${treeRef}:${cleanedDir}`;
+        try {
+          const out = execFileSync2("git", ["ls-tree", treeSpec], {
+            cwd: workspaceRoot,
+            encoding: "utf8",
+            maxBuffer: 4 * 1024 * 1024
+          });
+          const entries2 = out.split(/\r?\n/).filter((l) => l.length > 0).map((line) => {
+            const tabIdx = line.indexOf("	");
+            const meta = tabIdx >= 0 ? line.slice(0, tabIdx) : "";
+            const entryName = tabIdx >= 0 ? line.slice(tabIdx + 1) : line;
+            const objType = meta.split(/\s+/)[1] ?? "blob";
+            return { entryName, isDir: objType === "tree" };
+          }).filter((e) => !BLOCKED_PATH_PATTERNS.some((re) => re.test(e.entryName))).slice(0, MAX_LIST_ENTRIES).map((e) => e.isDir ? `${e.entryName}/` : e.entryName);
+          return entries2.join("\n") || "(empty directory)";
+        } catch {
+          return `Error: Directory not found at ${treeRef.slice(0, 7)}: ${dir}`;
+        }
+      }
       if (!fs2.existsSync(safeDir) || !fs2.statSync(safeDir).isDirectory()) {
         return `Error: Directory not found: ${dir}`;
       }

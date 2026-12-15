@@ -203,8 +203,12 @@ function renderRepos() {
   tbody.innerHTML = "";
   const filtered = getFilteredRepos();
 
+  const pendingTargets = getPendingPrTargets();
+  $("bulk-merge-btn").classList.toggle("hidden", pendingTargets.length === 0);
+  $("bulk-merge-btn").textContent = `⚡ オープン中の導入PRを一括マージ (${pendingTargets.length}件)`;
+
   $("bulk-install-btn").classList.toggle("hidden", state.selectedForInstall.size === 0);
-  $("bulk-install-btn").textContent = `選択した ${state.selectedForInstall.size} 件に一括導入PR作成`;
+  $("bulk-install-btn").textContent = `⚡ 選択した ${state.selectedForInstall.size} 件を一括導入 / @v1切替`;
 
   for (const repo of filtered) {
     const st = state.statuses.get(repo.name);
@@ -270,6 +274,14 @@ function renderRepos() {
     // 4. Auth & Config Pills
     const tdAuth = document.createElement("td");
     if (st && (st.workflowInstalled || st.openInstallPr)) {
+      const refTag = document.createElement("span");
+      const isV1 = st.pinnedRef === "v1";
+      refTag.className = `mini-tag${isV1 || st.workflowUpToDate ? " ok" : ""}`;
+      refTag.textContent = isV1
+        ? "@v1 自動追従 ✓"
+        : st.pinnedRef
+          ? `SHA:${st.pinnedRef.slice(0, 7)}`
+          : "ref未検出";
       const wif = document.createElement("span");
       wif.className = `mini-tag${st.hasWifVars ? " ok" : ""}`;
       wif.textContent = st.hasWifVars ? "Opus WIF ✓" : "WIF 未設定";
@@ -281,7 +293,7 @@ function renderRepos() {
         gem.title = "クリックして Gemini API キーを設定・一括配布";
         gem.addEventListener("click", openGeminiModal);
       }
-      tdAuth.append(wif, gem);
+      tdAuth.append(refTag, wif, gem);
     } else {
       tdAuth.innerHTML = `<span class="kpi-sub">-</span>`;
     }
@@ -324,7 +336,7 @@ function renderRepos() {
       const installBtn = document.createElement("button");
       installBtn.type = "button";
       installBtn.className = "btn btn-primary btn-sm";
-      installBtn.textContent = "＋ 導入PRを作成";
+      installBtn.textContent = "⚡ ワンクリック導入";
       installBtn.addEventListener("click", () => handleInstallRepo(repo.name, installBtn));
       tdAct.appendChild(installBtn);
     } else {
@@ -337,7 +349,7 @@ function renderRepos() {
         const upgBtn = document.createElement("button");
         upgBtn.type = "button";
         upgBtn.className = "btn btn-secondary btn-sm";
-        upgBtn.textContent = "🔄 最新版へ更新PR";
+        upgBtn.textContent = "🔄 @v1 自動追従へ切替";
         upgBtn.addEventListener("click", () => handleInstallRepo(repo.name, upgBtn));
         wrap.appendChild(upgBtn);
       }
@@ -393,6 +405,53 @@ async function inspectReposBatch(repoNames, isInitial = false) {
   }
 }
 
+function getPendingPrTargets() {
+  const list = [];
+  for (const repo of state.repos) {
+    if (state.hideArchived && repo.archived) continue;
+    const st = state.statuses.get(repo.name);
+    if (st?.openInstallPr) {
+      list.push({ repo: repo.name, prNumber: st.openInstallPr.number });
+    }
+  }
+  return list;
+}
+
+async function handleBulkMergePrs() {
+  const targets = getPendingPrTargets();
+  if (targets.length === 0) return;
+
+  const btn = $("bulk-merge-btn");
+  btn.disabled = true;
+  try {
+    const res = await api("/api/repos/bulk-merge", {
+      method: "POST",
+      body: JSON.stringify({ targets }),
+    });
+    let okCount = 0;
+    let failCount = 0;
+    for (const r of res.results || []) {
+      if (r.ok) {
+        okCount += 1;
+        if (r.status) state.statuses.set(r.repo, r.status);
+      } else {
+        failCount += 1;
+      }
+    }
+    if (failCount === 0) {
+      toast(`${okCount} 件の導入 PR を一括マージし、有効化しました！`);
+    } else {
+      toast(`${okCount} 件マージ完了 / ${failCount} 件はブランチ保護等で手動確認が必要です`, true);
+    }
+  } catch (err) {
+    toast(`一括マージエラー: ${err.message}`, true);
+  } finally {
+    btn.disabled = false;
+    updateKpis();
+    renderRepos();
+  }
+}
+
 async function handleInstallRepo(repoName, btn) {
   if (btn) btn.disabled = true;
   try {
@@ -400,14 +459,17 @@ async function handleInstallRepo(repoName, btn) {
       method: "POST",
       body: JSON.stringify({
         allowedAuthors: currentAllowedAuthorsValue(),
+        preferDirectCommit: true,
       }),
     });
     if (res.status) state.statuses.set(repoName, res.status);
     state.selectedForInstall.delete(repoName);
     if (res.alreadyInstalledAndCurrent) {
-      toast(`${repoName}: すでに最新構成で導入済みです（Variables/Secret を同期しました）`);
+      toast(`${repoName}: すでに最新構成 (@v1) で導入済みです`);
+    } else if (res.committedDirectly) {
+      toast(`${repoName}: PR不要で即時導入 (@v1 自動追従) 完了しました！`);
     } else {
-      toast(`${repoName}: 導入 PR #${res.prNumber} を作成しました！`);
+      toast(`${repoName}: ブランチ保護のため導入 PR #${res.prNumber} を作成しました！`);
     }
   } catch (err) {
     toast(`${repoName} 導入失敗: ${err.message}`, true);
@@ -679,11 +741,14 @@ function bindEvents() {
     renderRepos();
   });
 
+  $("bulk-merge-btn").addEventListener("click", handleBulkMergePrs);
+
   $("bulk-install-btn").addEventListener("click", async () => {
     const targets = [...state.selectedForInstall];
     $("bulk-install-btn").disabled = true;
-    for (const repoName of targets) {
-      await handleInstallRepo(repoName, null);
+    for (let i = 0; i < targets.length; i += 3) {
+      const batch = targets.slice(i, i + 3);
+      await Promise.all(batch.map((repoName) => handleInstallRepo(repoName, null)));
     }
     $("bulk-install-btn").disabled = false;
   });
@@ -750,7 +815,7 @@ async function init() {
     state.selectedAuthors = new Set(state.people.map((p) => p.login));
 
     $("org-pill").textContent = `Org: ${boot.org}`;
-    $("engine-pill").textContent = `Engine: ${String(boot.latestEngineSha).slice(0, 7)}`;
+    $("engine-pill").textContent = `Engine: @v1 (${String(boot.latestEngineSha).slice(0, 7)})`;
     refreshGeminiHeaderState();
     $("user-avatar").src = boot.user.avatarUrl;
     $("user-login").textContent = boot.user.login;

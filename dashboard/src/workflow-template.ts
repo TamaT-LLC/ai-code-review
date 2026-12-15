@@ -1,11 +1,12 @@
 export function buildCallerWorkflowYaml(params: {
   actionRepo: string;
-  pinnedSha: string;
+  pinnedSha?: string;
 }): string {
   const { actionRepo, pinnedSha } = params;
-  const actionRef = /^[0-9a-f]{40}$/i.test(pinnedSha)
-    ? `${actionRepo}@${pinnedSha} # v1`
-    : `${actionRepo}@v1`;
+  const actionRef =
+    pinnedSha && /^[0-9a-f]{40}$/i.test(pinnedSha)
+      ? `${actionRepo}@${pinnedSha} # v1`
+      : `${actionRepo}@v1`;
 
   return `name: AI Code Review
 
@@ -92,7 +93,8 @@ reviews:
 export function inspectInstalledWorkflowContent(
   yaml: string,
   actionRepo: string,
-  latestSha: string
+  latestSha: string,
+  options?: { requiresShaPinning?: boolean }
 ): {
   pinnedRef: string | null;
   isUpToDate: boolean;
@@ -103,9 +105,14 @@ export function inspectInstalledWorkflowContent(
   const pinnedRef = refMatch?.[1] ?? null;
   const supportsAuthorFilter =
     yaml.includes("AI_REVIEW_ALLOWED_AUTHORS") && yaml.includes("AI_REVIEW_ENABLED");
-  const isUpToDate =
-    Boolean(pinnedRef && latestSha && pinnedRef.toLowerCase() === latestSha.toLowerCase()) &&
-    supportsAuthorFilter;
+  const isCodeQlSafe = !yaml.includes("steps.pr.outputs.head_sha");
+
+  const requiresShaPinning = Boolean(options?.requiresShaPinning);
+  const refMatchesDesired = requiresShaPinning
+    ? Boolean(pinnedRef && latestSha && pinnedRef.toLowerCase() === latestSha.toLowerCase())
+    : pinnedRef === "v1";
+
+  const isUpToDate = refMatchesDesired && supportsAuthorFilter && isCodeQlSafe;
 
   return { pinnedRef, isUpToDate, supportsAuthorFilter };
 }

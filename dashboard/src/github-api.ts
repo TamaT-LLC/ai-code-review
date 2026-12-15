@@ -273,8 +273,9 @@ export async function inspectSingleRepo(params: {
   const { token, owner, repo, actionRepo, latestSha } = params;
 
   try {
-    const [workflowText, varsRes, secretsRes, prsRes] = await Promise.all([
+    const [workflowText, actionsPolicyText, varsRes, secretsRes, prsRes] = await Promise.all([
       getRepoTextFile(token, owner, repo, ".github/workflows/ai-review.yml"),
+      getRepoTextFile(token, owner, repo, ".github/actions-policy.json"),
       ghFetch<{ variables: Array<{ name: string; value: string }> }>(
         token,
         `/repos/${owner}/${repo}/actions/variables?per_page=100`
@@ -298,7 +299,9 @@ export async function inspectSingleRepo(params: {
     const secretSet = new Set((secretsRes.data.secrets ?? []).map((s) => s.name));
 
     const wfInfo = workflowText
-      ? inspectInstalledWorkflowContent(workflowText, actionRepo, latestSha)
+      ? inspectInstalledWorkflowContent(workflowText, actionRepo, latestSha, {
+          requiresShaPinning: Boolean(actionsPolicyText),
+        })
       : { pinnedRef: null, isUpToDate: false, supportsAuthorFilter: false };
 
     const rawEnabled = (varMap.get("AI_REVIEW_ENABLED") ?? "true").trim().toLowerCase();
@@ -425,7 +428,13 @@ export async function provisionRepoInstallPr(params: {
   allowedAuthors: string;
   defaults: ProvisionDefaults;
   customGeminiApiKey?: string;
-}): Promise<{ prNumber: number; prUrl: string; alreadyInstalledAndCurrent?: boolean }> {
+  preferDirectCommit?: boolean;
+}): Promise<{
+  prNumber: number;
+  prUrl: string;
+  alreadyInstalledAndCurrent?: boolean;
+  committedDirectly?: boolean;
+}> {
   const {
     token,
     owner,
@@ -435,6 +444,7 @@ export async function provisionRepoInstallPr(params: {
     allowedAuthors,
     defaults,
     customGeminiApiKey,
+    preferDirectCommit = true,
   } = params;
 
   // 1. Get repo metadata & default branch HEAD commit
@@ -514,12 +524,17 @@ export async function provisionRepoInstallPr(params: {
   await Promise.all(varJobs);
 
   // 3. Build desired workflow & .coderabbit.yaml content
-  const [existingWorkflow, existingCodeRabbit] = await Promise.all([
+  const [existingWorkflow, existingCodeRabbit, actionsPolicyText] = await Promise.all([
     getRepoTextFile(token, owner, repo, ".github/workflows/ai-review.yml", defaultBranch),
     getRepoTextFile(token, owner, repo, ".coderabbit.yaml", defaultBranch),
+    getRepoTextFile(token, owner, repo, ".github/actions-policy.json", defaultBranch),
   ]);
 
-  const desiredWorkflow = buildCallerWorkflowYaml({ actionRepo, pinnedSha: latestSha });
+  const requiresShaPinning = Boolean(actionsPolicyText);
+  const desiredWorkflow = buildCallerWorkflowYaml({
+    actionRepo,
+    pinnedSha: requiresShaPinning ? latestSha : "v1",
+  });
   const desiredCodeRabbit = buildDisabledCodeRabbitYaml(existingCodeRabbit);
 
   if (
@@ -531,7 +546,7 @@ export async function provisionRepoInstallPr(params: {
     return { prNumber: 0, prUrl: "", alreadyInstalledAndCurrent: true };
   }
 
-  // 4. Create atomic Git commit on `ci/add-ai-code-review`
+  // 4. Create atomic Git commit
   const { data: baseCommit } = await ghFetch<{ tree: { sha: string } }>(
     token,
     `/repos/${owner}/${repo}/git/commits/${baseCommitSha}`
@@ -577,7 +592,7 @@ export async function provisionRepoInstallPr(params: {
 
   const isUpgrade = Boolean(existingWorkflow);
   const commitMessage = isUpgrade
-    ? "ci: upgrade AI code review workflow (author filter & pause toggle support)"
+    ? "ci: switch AI code review workflow to @v1 auto-tracking"
     : "ci: add self-hosted AI code review workflow (Opus 5.5 / Gemini 4 Neon)";
 
   const { data: newCommit } = await ghFetch<{ sha: string }>(
@@ -593,6 +608,44 @@ export async function provisionRepoInstallPr(params: {
       }),
     }
   );
+
+  // 4b. Fast-path: attempt safe fast-forward commit directly on defaultBranch when permitted
+  // (Automatically falls back to opening a PR if the repository has branch protection / rulesets)
+  if (preferDirectCommit) {
+    try {
+      await ghFetch(
+        token,
+        `/repos/${owner}/${repo}/git/refs/heads/${encodeURIComponent(defaultBranch)}`,
+        {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            sha: newCommit.sha,
+            force: false,
+          }),
+        }
+      );
+
+      // Clean up any stale install branch best-effort
+      try {
+        await ghFetch(token, `/repos/${owner}/${repo}/git/refs/heads/${INSTALL_BRANCH}`, {
+          method: "DELETE",
+        });
+      } catch {
+        // ignore if install branch did not exist
+      }
+
+      return { prNumber: 0, prUrl: "", committedDirectly: true };
+    } catch (err) {
+      if (
+        !(err instanceof GitHubApiError) ||
+        ![403, 409, 422].includes(err.status)
+      ) {
+        throw err;
+      }
+      // Protected branch / ruleset active -> fall back cleanly to PR creation below
+    }
+  }
 
   // Create or force-update branch `ci/add-ai-code-review`
   try {
