@@ -109,7 +109,7 @@ export function inspectInstalledWorkflowContent(
 
   const requiresShaPinning = Boolean(options?.requiresShaPinning);
   const refMatchesDesired = requiresShaPinning
-    ? Boolean(pinnedRef && latestSha && pinnedRef.toLowerCase() === latestSha.toLowerCase())
+    ? Boolean(pinnedRef && /^[0-9a-f]{40}$/i.test(pinnedRef))
     : pinnedRef === "v1";
 
   const isUpToDate = refMatchesDesired && supportsAuthorFilter && isCodeQlSafe;
