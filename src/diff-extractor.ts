@@ -143,6 +143,74 @@ export function parseUnifiedDiff(diffText: string): {
 }
 
 /**
+ * Annotates unified diff hunk lines with explicit 1-based RIGHT-side line numbers (`R42 | +...`)
+ * and marks deleted lines (`DEL | -...`) so the LLM never miscounts line offsets or targets
+ * left-side deleted lines when emitting inline findings and GitHub `suggestion` blocks.
+ */
+export function annotateUnifiedDiffWithRightLines(diffText: string): string {
+  if (!diffText.trim()) return diffText;
+
+  const out: string[] = [];
+  let currentFile: string | null = null;
+  let currentRightLine = 0;
+  let inHunk = false;
+
+  for (const line of diffText.split(/\r?\n/)) {
+    if (line.startsWith("diff --git ")) {
+      inHunk = false;
+      currentFile = null;
+      out.push(line);
+      continue;
+    }
+
+    if (line.startsWith("--- ")) {
+      out.push(line);
+      continue;
+    }
+
+    if (line.startsWith("+++ ")) {
+      const target = line.slice(4).trim();
+      currentFile = target === "/dev/null" ? null : target.startsWith("b/") ? target.slice(2) : target;
+      out.push(line);
+      continue;
+    }
+
+    if (line.startsWith("@@ ")) {
+      const m = line.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+      if (m?.[1] && currentFile) {
+        currentRightLine = Number.parseInt(m[1], 10);
+        inHunk = true;
+      } else {
+        inHunk = false;
+      }
+      out.push(line);
+      continue;
+    }
+
+    if (!inHunk || !currentFile) {
+      out.push(line);
+      continue;
+    }
+
+    if (line.startsWith("+")) {
+      const tag = `R${currentRightLine}`.padEnd(5, " ");
+      out.push(`${tag} | ${line}`);
+      currentRightLine += 1;
+    } else if (line.startsWith("-")) {
+      out.push(`DEL   | ${line}`);
+    } else if (line.startsWith(" ")) {
+      const tag = `R${currentRightLine}`.padEnd(5, " ");
+      out.push(`${tag} | ${line}`);
+      currentRightLine += 1;
+    } else {
+      out.push(line);
+    }
+  }
+
+  return out.join("\n");
+}
+
+/**
  * Filter a multi-file unified diff string by excluding files that match `excludeGlobs`.
  */
 export function filterUnifiedDiff(

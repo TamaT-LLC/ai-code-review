@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { parseExcludeGlobsFromYaml } from "../src/config-loader.ts";
 import {
+  annotateUnifiedDiffWithRightLines,
   extractLastReviewedSha,
   filterUnifiedDiff,
   formatReviewedShaMarker,
@@ -77,4 +78,23 @@ test("extractLastReviewedSha retrieves the latest 40-char marker", () => {
   ];
   assert.equal(extractLastReviewedSha(bodies), sha2);
   assert.equal(extractLastReviewedSha(["No marker here"]), null);
+});
+
+test("annotateUnifiedDiffWithRightLines prefixes added/context lines with exact 1-based right line numbers", () => {
+  const diff = [
+    "diff --git a/src/app.ts b/src/app.ts",
+    "--- a/src/app.ts",
+    "+++ b/src/app.ts",
+    "@@ -10,3 +20,4 @@",
+    " const a = 1;",
+    "-const b = 2;",
+    "+const b = 3;",
+    "+const c = 4;",
+  ].join("\n");
+
+  const annotated = annotateUnifiedDiffWithRightLines(diff);
+  assert.ok(annotated.includes("R20   |  const a = 1;"));
+  assert.ok(annotated.includes("DEL   | -const b = 2;"));
+  assert.ok(annotated.includes("R21   | +const b = 3;"));
+  assert.ok(annotated.includes("R22   | +const c = 4;"));
 });
