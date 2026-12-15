@@ -273,8 +273,25 @@ function gitRefExists(workspaceRoot, ref) {
     return false;
   }
 }
+function ensureCommitFetched(workspaceRoot, sha) {
+  if (!/^[0-9a-f]{40}$/i.test(sha) || gitRefExists(workspaceRoot, sha)) {
+    return;
+  }
+  try {
+    execFileSync("git", ["fetch", "--no-tags", "--depth=50", "origin", sha], {
+      cwd: workspaceRoot,
+      stdio: "ignore"
+    });
+  } catch {
+  }
+}
 function extractDiffFromGit(params) {
   const { workspaceRoot, baseSha, headSha, previousReviewedSha, excludeGlobs, forcedFullDiff } = params;
+  ensureCommitFetched(workspaceRoot, baseSha);
+  ensureCommitFetched(workspaceRoot, headSha);
+  if (previousReviewedSha) {
+    ensureCommitFetched(workspaceRoot, previousReviewedSha);
+  }
   let mode = "full";
   let effectiveBase = baseSha;
   if (!forcedFullDiff && previousReviewedSha && previousReviewedSha !== headSha && gitRefExists(workspaceRoot, previousReviewedSha)) {
@@ -902,18 +919,32 @@ function resolveSafeRepoPath(workspaceRoot, relPath) {
   return candidate;
 }
 function executeReadOnlyTool(workspaceRoot, name, args) {
+  const treeRef = (process.env.AI_REVIEW_GIT_TREE_REF || "").trim();
   try {
     if (name === "read_repo_file") {
-      const relPath = String(args.path ?? "");
+      const relPath = String(args.path ?? "").replace(/\\/g, "/").replace(/^\/+/, "");
       if (!relPath) return "Error: 'path' is required.";
       const safePath = resolveSafeRepoPath(workspaceRoot, relPath);
-      if (!fs2.existsSync(safePath) || !fs2.statSync(safePath).isFile()) {
-        return `Error: File not found: ${relPath}`;
-      }
       const startLine = Math.max(1, Number(args.start_line ?? 1) || 1);
       const requestedEnd = Number(args.end_line ?? startLine + MAX_READ_LINES - 1) || startLine + MAX_READ_LINES - 1;
       const endLine = Math.min(requestedEnd, startLine + MAX_READ_LINES - 1);
-      const content = fs2.readFileSync(safePath, "utf8");
+      let content;
+      if (treeRef && /^[0-9a-f]{40}$/i.test(treeRef)) {
+        try {
+          content = execFileSync2("git", ["show", `${treeRef}:${relPath}`], {
+            cwd: workspaceRoot,
+            encoding: "utf8",
+            maxBuffer: 4 * 1024 * 1024
+          });
+        } catch {
+          return `Error: File not found at ${treeRef.slice(0, 7)}: ${relPath}`;
+        }
+      } else {
+        if (!fs2.existsSync(safePath) || !fs2.statSync(safePath).isFile()) {
+          return `Error: File not found: ${relPath}`;
+        }
+        content = fs2.readFileSync(safePath, "utf8");
+      }
       const lines = content.split(/\r?\n/);
       const slice = lines.slice(startLine - 1, endLine);
       const numbered = slice.map((l, idx) => `${startLine + idx}: ${l}`).join("\n");
@@ -1610,6 +1641,9 @@ async function main() {
   if (diff.changedFiles.length === 0 || !diff.rawDiff.trim()) {
     console.log("[ai-review] No reviewable diff after exclude filters; skipping.");
     return;
+  }
+  if (trigger.eventName === "issue_comment") {
+    process.env.AI_REVIEW_GIT_TREE_REF = trigger.headSha;
   }
   const route = decideModelRoute(trigger, diff, config, {
     opusModel,

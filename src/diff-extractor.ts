@@ -190,6 +190,20 @@ function gitRefExists(workspaceRoot: string, ref: string): boolean {
   }
 }
 
+function ensureCommitFetched(workspaceRoot: string, sha: string): void {
+  if (!/^[0-9a-f]{40}$/i.test(sha) || gitRefExists(workspaceRoot, sha)) {
+    return;
+  }
+  try {
+    execFileSync("git", ["fetch", "--no-tags", "--depth=50", "origin", sha], {
+      cwd: workspaceRoot,
+      stdio: "ignore",
+    });
+  } catch {
+    // Best-effort fetch; caller diff will report if unreachable
+  }
+}
+
 export function extractDiffFromGit(params: {
   workspaceRoot: string;
   baseSha: string;
@@ -200,6 +214,14 @@ export function extractDiffFromGit(params: {
 }): ExtractedDiff {
   const { workspaceRoot, baseSha, headSha, previousReviewedSha, excludeGlobs, forcedFullDiff } =
     params;
+
+  // On `issue_comment` triggers, actions/checkout checks out the default branch (to satisfy CodeQL
+  // untrusted-checkout rules), so fetch baseSha and headSha objects directly into .git without checkout.
+  ensureCommitFetched(workspaceRoot, baseSha);
+  ensureCommitFetched(workspaceRoot, headSha);
+  if (previousReviewedSha) {
+    ensureCommitFetched(workspaceRoot, previousReviewedSha);
+  }
 
   let mode: "full" | "incremental" = "full";
   let effectiveBase = baseSha;

@@ -106,19 +106,35 @@ export function executeReadOnlyTool(
   name: string,
   args: Record<string, unknown>
 ): string {
+  const treeRef = (process.env.AI_REVIEW_GIT_TREE_REF || "").trim();
+
   try {
     if (name === "read_repo_file") {
-      const relPath = String(args.path ?? "");
+      const relPath = String(args.path ?? "").replace(/\\/g, "/").replace(/^\/+/, "");
       if (!relPath) return "Error: 'path' is required.";
       const safePath = resolveSafeRepoPath(workspaceRoot, relPath);
-      if (!fs.existsSync(safePath) || !fs.statSync(safePath).isFile()) {
-        return `Error: File not found: ${relPath}`;
-      }
       const startLine = Math.max(1, Number(args.start_line ?? 1) || 1);
       const requestedEnd = Number(args.end_line ?? startLine + MAX_READ_LINES - 1) || startLine + MAX_READ_LINES - 1;
       const endLine = Math.min(requestedEnd, startLine + MAX_READ_LINES - 1);
 
-      const content = fs.readFileSync(safePath, "utf8");
+      let content: string;
+      if (treeRef && /^[0-9a-f]{40}$/i.test(treeRef)) {
+        try {
+          content = execFileSync("git", ["show", `${treeRef}:${relPath}`], {
+            cwd: workspaceRoot,
+            encoding: "utf8",
+            maxBuffer: 4 * 1024 * 1024,
+          });
+        } catch {
+          return `Error: File not found at ${treeRef.slice(0, 7)}: ${relPath}`;
+        }
+      } else {
+        if (!fs.existsSync(safePath) || !fs.statSync(safePath).isFile()) {
+          return `Error: File not found: ${relPath}`;
+        }
+        content = fs.readFileSync(safePath, "utf8");
+      }
+
       const lines = content.split(/\r?\n/);
       const slice = lines.slice(startLine - 1, endLine);
       const numbered = slice.map((l, idx) => `${startLine + idx}: ${l}`).join("\n");

@@ -256,6 +256,11 @@ async function main() {
     return;
   }
 
+  // On issue_comment triggers, read_repo_file reads directly from headSha git object storage
+  if (trigger.eventName === "issue_comment") {
+    process.env.AI_REVIEW_GIT_TREE_REF = trigger.headSha;
+  }
+
   const route = decideModelRoute(trigger, diff, config, {
     opusModel,
     neonModel,
