@@ -128,3 +128,40 @@ export function generateRandomState(): string {
   const buf = crypto.getRandomValues(new Uint8Array(24));
   return bytesToBase64Url(buf);
 }
+
+/**
+ * Encrypts an arbitrary secret string (such as DEFAULT_GEMINI_API_KEY stored in KV)
+ * with AES-256-GCM derived from SESSION_SECRET so KV never holds plaintext secrets.
+ */
+export async function encryptSecretAtRest(
+  plaintext: string,
+  masterSecret: string
+): Promise<string> {
+  const key = await deriveAesKey(masterSecret);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const encoded = new TextEncoder().encode(plaintext);
+  const cipherBuf = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, encoded);
+  const cipherBytes = new Uint8Array(cipherBuf);
+
+  const combined = new Uint8Array(iv.length + cipherBytes.length);
+  combined.set(iv, 0);
+  combined.set(cipherBytes, iv.length);
+  return bytesToBase64Url(combined);
+}
+
+export async function decryptSecretAtRest(
+  encrypted: string,
+  masterSecret: string
+): Promise<string | null> {
+  try {
+    const combined = base64UrlToBytes(encrypted);
+    if (combined.length < 16) return null;
+    const iv = combined.slice(0, 12);
+    const cipher = combined.slice(12);
+    const key = await deriveAesKey(masterSecret);
+    const plainBuf = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, cipher);
+    return new TextDecoder().decode(plainBuf);
+  } catch {
+    return null;
+  }
+}

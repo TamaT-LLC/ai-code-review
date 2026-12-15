@@ -3,11 +3,20 @@ import test from "node:test";
 import blakejs from "blakejs";
 import nacl from "tweetnacl";
 import {
+  decryptSecretAtRest,
   decryptSessionCookie,
+  encryptSecretAtRest,
   encryptSessionCookie,
   sealGitHubActionsSecret,
   type SessionData,
 } from "../src/crypto.ts";
+
+test("encryptSecretAtRest roundtrips AES-256-GCM and rejects wrong key", async () => {
+  const enc = await encryptSecretAtRest("AIzaSy-kv-stored-key", "master-session-secret");
+  assert.ok(!enc.includes("AIzaSy"));
+  assert.equal(await decryptSecretAtRest(enc, "master-session-secret"), "AIzaSy-kv-stored-key");
+  assert.equal(await decryptSecretAtRest(enc, "wrong-secret"), null);
+});
 
 test("sealGitHubActionsSecret matches libsodium crypto_box_seal decryption", () => {
   const recipient = nacl.box.keyPair();

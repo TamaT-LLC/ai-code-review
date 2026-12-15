@@ -160,6 +160,45 @@ body {
   color: var(--text-muted);
 }
 
+.meta-pill-btn {
+  cursor: pointer;
+  transition: border-color 0.15s, color 0.15s;
+}
+
+.meta-pill-btn:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.meta-pill-btn.warn {
+  border-color: rgba(245, 158, 11, 0.5);
+  color: #fcd34d;
+  background: var(--amber-bg);
+}
+
+.gemini-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 18px;
+  border-radius: var(--radius);
+  background: var(--amber-bg);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  font-size: 13px;
+  flex-wrap: wrap;
+}
+
+.gemini-banner div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.gemini-banner strong {
+  color: #fcd34d;
+}
+
 .user-chip {
   display: flex;
   align-items: center;

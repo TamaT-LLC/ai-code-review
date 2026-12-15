@@ -9,6 +9,10 @@ routes = [
 directory = "./public"
 binding = "ASSETS"
 
+[[kv_namespaces]]
+binding = "CONFIG_KV"
+id = "a6a2b8ad01fe462e84399ed995fb59f3"
+
 [vars]
 ALLOWED_GITHUB_ORG = "TamaT-LLC"
 ACTION_REPO = "TamaT-LLC/ai-code-review"

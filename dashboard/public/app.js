@@ -2,7 +2,11 @@ const state = {
   org: "",
   latestEngineSha: "",
   user: null,
-  serverDefaults: { hasAnthropicWifDefaults: false, hasDefaultGeminiKey: false },
+  serverDefaults: {
+    hasAnthropicWifDefaults: false,
+    hasDefaultGeminiKey: false,
+    geminiKeyMask: null,
+  },
   people: [],
   authorMode: "all", // "all" | "selected"
   selectedAuthors: new Set(),
@@ -272,6 +276,11 @@ function renderRepos() {
       const gem = document.createElement("span");
       gem.className = `mini-tag${st.hasGeminiSecret ? " ok" : ""}`;
       gem.textContent = st.hasGeminiSecret ? "Neon ✓" : "Gemini 未設定";
+      if (!st.hasGeminiSecret) {
+        gem.style.cursor = "pointer";
+        gem.title = "クリックして Gemini API キーを設定・一括配布";
+        gem.addEventListener("click", openGeminiModal);
+      }
       tdAuth.append(wif, gem);
     } else {
       tdAuth.innerHTML = `<span class="kpi-sub">-</span>`;
@@ -481,6 +490,72 @@ async function handleSyncAuthorsGlobal() {
   }
 }
 
+function refreshGeminiHeaderState() {
+  const hasGem = state.serverDefaults.hasDefaultGeminiKey;
+  const mask = state.serverDefaults.geminiKeyMask;
+  const btn = $("gemini-settings-btn");
+  btn.textContent = hasGem
+    ? `🔑 自動配布: WIF + Gemini (${mask || "設定済"}) ✓`
+    : "🔑 Gemini キー未設定 (クリックで登録)";
+  btn.classList.toggle("warn", !hasGem);
+  $("gemini-banner").classList.toggle("hidden", hasGem);
+}
+
+function openGeminiModal() {
+  const hasGem = state.serverDefaults.hasDefaultGeminiKey;
+  const mask = state.serverDefaults.geminiKeyMask;
+  $("gemini-current-status").textContent = hasGem
+    ? `現在の状態: 暗号化保存済み (${mask || "有効"}) — 空欄のまま実行すると未設定リポへ再配布します`
+    : "現在の状態: 未設定 — Google AI Studio のキーを貼り付けてください";
+  $("gemini-key-input").value = "";
+  $("gemini-modal").classList.remove("hidden");
+  $("gemini-key-input").focus();
+}
+
+async function handleSaveAndSyncGeminiKey() {
+  const rawKey = $("gemini-key-input").value.trim();
+  if (!rawKey && !state.serverDefaults.hasDefaultGeminiKey) {
+    toast("Gemini API キーを入力してください", true);
+    return;
+  }
+
+  const targetRepos = [...state.statuses.values()]
+    .filter((st) => st.workflowInstalled || st.openInstallPr)
+    .map((st) => st.repo);
+
+  const saveBtn = $("gemini-modal-save");
+  saveBtn.disabled = true;
+  try {
+    const res = await api("/api/settings/gemini-key", {
+      method: "POST",
+      body: JSON.stringify({
+        geminiApiKey: rawKey || undefined,
+        repos: targetRepos,
+      }),
+    });
+    state.serverDefaults.hasDefaultGeminiKey = true;
+    state.serverDefaults.geminiKeyMask = res.geminiKeyMask;
+    for (const r of res.results || []) {
+      if (r.ok && state.statuses.has(r.repo)) {
+        state.statuses.set(r.repo, { ...state.statuses.get(r.repo), hasGeminiSecret: true });
+      }
+    }
+    const okCount = (res.results || []).filter((r) => r.ok).length;
+    refreshGeminiHeaderState();
+    renderRepos();
+    $("gemini-modal").classList.add("hidden");
+    toast(
+      targetRepos.length > 0
+        ? `Gemini キーを暗号化保存し、${okCount} 件の導入済みリポジトリへ一括配布しました！`
+        : "Gemini キーを暗号化保存しました（今後の導入PR作成時に自動配布されます）！"
+    );
+  } catch (err) {
+    toast(`Gemini キー保存エラー: ${err.message}`, true);
+  } finally {
+    saveBtn.disabled = false;
+  }
+}
+
 function openRepoModal(repoName, currentVal) {
   state.modalRepo = repoName;
   $("modal-title").textContent = `${repoName} の対象メンバー設定`;
@@ -613,6 +688,13 @@ function bindEvents() {
     $("bulk-install-btn").disabled = false;
   });
 
+  $("gemini-settings-btn").addEventListener("click", openGeminiModal);
+  $("gemini-banner-btn").addEventListener("click", openGeminiModal);
+  $("gemini-modal-cancel").addEventListener("click", () => {
+    $("gemini-modal").classList.add("hidden");
+  });
+  $("gemini-modal-save").addEventListener("click", handleSaveAndSyncGeminiKey);
+
   $("modal-cancel").addEventListener("click", () => {
     $("repo-modal").classList.add("hidden");
   });
@@ -669,12 +751,7 @@ async function init() {
 
     $("org-pill").textContent = `Org: ${boot.org}`;
     $("engine-pill").textContent = `Engine: ${String(boot.latestEngineSha).slice(0, 7)}`;
-    $("defaults-pill").textContent =
-      boot.serverDefaults.hasAnthropicWifDefaults && boot.serverDefaults.hasDefaultGeminiKey
-        ? "自動配布設定: WIF + Gemini ✓"
-        : boot.serverDefaults.hasAnthropicWifDefaults
-          ? "自動配布設定: WIF のみ (Gemini未設定)"
-          : "自動配布設定: 一部未設定";
+    refreshGeminiHeaderState();
     $("user-avatar").src = boot.user.avatarUrl;
     $("user-login").textContent = boot.user.login;
     $("user-role").textContent = boot.user.role;

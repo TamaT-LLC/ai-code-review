@@ -1,5 +1,7 @@
 import {
+  decryptSecretAtRest,
   decryptSessionCookie,
+  encryptSecretAtRest,
   encryptSessionCookie,
   generateRandomState,
   type SessionData,
@@ -13,12 +15,17 @@ import {
   mergeInstallPr,
   provisionRepoInstallPr,
   runWithConcurrency,
+  upsertRepoSecret,
   upsertRepoVariable,
   verifyOrgMember,
 } from "./github-api.ts";
 
 export interface Env {
   ASSETS: { fetch(request: Request): Promise<Response> };
+  CONFIG_KV?: {
+    get(key: string): Promise<string | null>;
+    put(key: string, value: string): Promise<void>;
+  };
   ALLOWED_GITHUB_ORG: string;
   ACTION_REPO: string;
   GITHUB_CLIENT_ID?: string;
@@ -37,6 +44,22 @@ const SESSION_COOKIE = "tamat_ai_review_sess";
 const OAUTH_STATE_COOKIE = "tamat_oauth_state";
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const REQUIRED_SESSION_VERSION = 2; // v2 enforces `repo workflow read:org` OAuth scopes
+const KV_GEMINI_KEY = "gemini_api_key_v1";
+
+async function resolveStoredGeminiApiKey(env: Env): Promise<string | undefined> {
+  const fromEnv = (env.DEFAULT_GEMINI_API_KEY || "").trim();
+  if (fromEnv) return fromEnv;
+  if (!env.CONFIG_KV || !env.SESSION_SECRET) return undefined;
+  const rawEnc = await env.CONFIG_KV.get(KV_GEMINI_KEY);
+  if (!rawEnc) return undefined;
+  const dec = await decryptSecretAtRest(rawEnc, env.SESSION_SECRET);
+  return dec?.trim() || undefined;
+}
+
+function maskSecretSuffix(secret: string | undefined): string | null {
+  if (!secret || secret.length < 6) return null;
+  return `...${secret.slice(-4)}`;
+}
 
 function jsonResponse(body: unknown, status = 200, extraHeaders?: HeadersInit): Response {
   return new Response(JSON.stringify(body), {
@@ -257,10 +280,11 @@ export default {
         }
 
         if (url.pathname === "/api/bootstrap" && request.method === "GET") {
-          const [latestSha, repos, people] = await Promise.all([
+          const [latestSha, repos, people, storedGeminiKey] = await Promise.all([
             fetchLatestEngineSha(sess.token, actionRepo),
             listOrgRepos(sess.token, org),
             listOrgPeople(sess.token, org),
+            resolveStoredGeminiApiKey(env),
           ]);
 
           return jsonResponse({
@@ -277,10 +301,52 @@ export default {
               hasAnthropicWifDefaults: Boolean(
                 env.DEFAULT_ANTHROPIC_ORG_ID && env.DEFAULT_ANTHROPIC_FEDERATION_RULE_ID
               ),
-              hasDefaultGeminiKey: Boolean(env.DEFAULT_GEMINI_API_KEY),
+              hasDefaultGeminiKey: Boolean(storedGeminiKey),
+              geminiKeyMask: maskSecretSuffix(storedGeminiKey),
             },
             people,
             repos,
+          });
+        }
+
+        // POST /api/settings/gemini-key (Save encrypted default Gemini key to KV & bulk-distribute to repos)
+        if (url.pathname === "/api/settings/gemini-key" && request.method === "POST") {
+          const body = (await request.json().catch(() => ({}))) as {
+            geminiApiKey?: string;
+            repos?: string[];
+          };
+          const incomingKey = (body.geminiApiKey ?? "").trim();
+
+          if (incomingKey) {
+            if (!env.CONFIG_KV || !env.SESSION_SECRET) {
+              return jsonResponse(
+                { error: "CONFIG_KV or SESSION_SECRET is not configured on Worker." },
+                500
+              );
+            }
+            const encrypted = await encryptSecretAtRest(incomingKey, env.SESSION_SECRET);
+            await env.CONFIG_KV.put(KV_GEMINI_KEY, encrypted);
+          }
+
+          const activeKey = incomingKey || (await resolveStoredGeminiApiKey(env));
+          if (!activeKey) {
+            return jsonResponse({ error: "Gemini API キーを入力してください。" }, 400);
+          }
+
+          const targetRepos = Array.isArray(body.repos) ? body.repos.slice(0, 100) : [];
+          const results = await runWithConcurrency(targetRepos, 6, async (repoName) => {
+            try {
+              await upsertRepoSecret(sess.token, org, repoName, "GEMINI_API_KEY", activeKey);
+              return { repo: repoName, ok: true };
+            } catch (err) {
+              return { repo: repoName, ok: false, error: (err as Error).message };
+            }
+          });
+
+          return jsonResponse({
+            saved: true,
+            geminiKeyMask: maskSecretSuffix(activeKey),
+            results,
           });
         }
 
@@ -312,6 +378,7 @@ export default {
           };
           const latestSha = await fetchLatestEngineSha(sess.token, actionRepo);
 
+          const storedGeminiKey = await resolveStoredGeminiApiKey(env);
           const res = await provisionRepoInstallPr({
             token: sess.token,
             owner: org,
@@ -324,7 +391,7 @@ export default {
               anthropicFederationRuleId: env.DEFAULT_ANTHROPIC_FEDERATION_RULE_ID,
               anthropicServiceAccountId: env.DEFAULT_ANTHROPIC_SERVICE_ACCOUNT_ID,
               anthropicWorkspaceId: env.DEFAULT_ANTHROPIC_WORKSPACE_ID,
-              geminiApiKey: env.DEFAULT_GEMINI_API_KEY,
+              geminiApiKey: storedGeminiKey,
             },
             customGeminiApiKey: body.customGeminiApiKey,
           });
