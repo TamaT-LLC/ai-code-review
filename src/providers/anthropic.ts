@@ -51,18 +51,20 @@ export async function runAnthropicReview(params: {
 }): Promise<ProviderRunResult> {
   const { authHeaders, model, systemPrompt, userPrompt, workspaceRoot, maxToolTurns } = params;
 
-  const tools = [
+  const submitTool = {
+    name: "submit_review",
+    description:
+      "Submit the final structured code review once all necessary code verification is complete.",
+    input_schema: SUBMIT_REVIEW_SCHEMA,
+  };
+
+  const allTools = [
     ...REPO_TOOL_DEFINITIONS.map((t) => ({
       name: t.name,
       description: t.description,
       input_schema: t.parameters,
     })),
-    {
-      name: "submit_review",
-      description:
-        "Submit the final structured code review once all necessary code verification is complete.",
-      input_schema: SUBMIT_REVIEW_SCHEMA,
-    },
+    submitTool,
   ];
 
   // Put cache_control on the system prompt and the large initial PR diff message
@@ -87,6 +89,8 @@ export async function runAnthropicReview(params: {
   for (let turn = 0; turn <= maxToolTurns; turn += 1) {
     const isFinalTurn = turn === maxToolTurns;
 
+    // Frontier thinking models (such as claude-opus-5-5) reject forced tool_choice ("tool" / "any").
+    // Always keep tool_choice: "auto", and on the final turn expose only `submit_review`.
     const body: Record<string, unknown> = {
       model,
       max_tokens: 8192,
@@ -97,10 +101,8 @@ export async function runAnthropicReview(params: {
           cache_control: { type: "ephemeral" },
         },
       ],
-      tools,
-      tool_choice: isFinalTurn
-        ? { type: "tool", name: "submit_review" }
-        : { type: "auto" },
+      tools: isFinalTurn ? [submitTool] : allTools,
+      tool_choice: { type: "auto" },
       messages,
     };
 
@@ -170,11 +172,18 @@ export async function runAnthropicReview(params: {
     toolTurnsUsed += 1;
     messages.push({ role: "assistant", content: data.content });
 
-    const toolResults = toolUses.map((call) => ({
+    const toolResults: Array<Record<string, unknown>> = toolUses.map((call) => ({
       type: "tool_result",
       tool_use_id: call.id,
       content: executeReadOnlyTool(workspaceRoot, call.name, call.input),
     }));
+
+    if (turn + 1 === maxToolTurns) {
+      toolResults.push({
+        type: "text",
+        text: "Tool exploration turn limit reached. Call `submit_review` now with your final structured review.",
+      });
+    }
 
     messages.push({ role: "user", content: toolResults });
   }

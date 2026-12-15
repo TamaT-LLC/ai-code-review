@@ -978,17 +978,18 @@ var ApiError = class extends Error {
 };
 async function runAnthropicReview(params) {
   const { authHeaders, model, systemPrompt, userPrompt, workspaceRoot, maxToolTurns } = params;
-  const tools = [
+  const submitTool = {
+    name: "submit_review",
+    description: "Submit the final structured code review once all necessary code verification is complete.",
+    input_schema: SUBMIT_REVIEW_SCHEMA
+  };
+  const allTools = [
     ...REPO_TOOL_DEFINITIONS.map((t) => ({
       name: t.name,
       description: t.description,
       input_schema: t.parameters
     })),
-    {
-      name: "submit_review",
-      description: "Submit the final structured code review once all necessary code verification is complete.",
-      input_schema: SUBMIT_REVIEW_SCHEMA
-    }
+    submitTool
   ];
   const messages = [
     {
@@ -1018,8 +1019,8 @@ async function runAnthropicReview(params) {
           cache_control: { type: "ephemeral" }
         }
       ],
-      tools,
-      tool_choice: isFinalTurn ? { type: "tool", name: "submit_review" } : { type: "auto" },
+      tools: isFinalTurn ? [submitTool] : allTools,
+      tool_choice: { type: "auto" },
       messages
     };
     const res = await fetch("https://api.anthropic.com/v1/messages", {
@@ -1082,6 +1083,12 @@ async function runAnthropicReview(params) {
       tool_use_id: call.id,
       content: executeReadOnlyTool(workspaceRoot, call.name, call.input)
     }));
+    if (turn + 1 === maxToolTurns) {
+      toolResults.push({
+        type: "text",
+        text: "Tool exploration turn limit reached. Call `submit_review` now with your final structured review."
+      });
+    }
     messages.push({ role: "user", content: toolResults });
   }
   throw new Error("Anthropic review did not produce a final submit_review payload.");
@@ -1216,17 +1223,18 @@ function isNonThoughtTextPart(part) {
 }
 async function runGeminiReview(params) {
   const { apiKey, model, thinkingLevel, systemPrompt, userPrompt, workspaceRoot, maxToolTurns } = params;
-  const functionDeclarations = [
+  const submitDecl = {
+    name: "submit_review",
+    description: "Submit the final structured code review once all necessary code verification is complete.",
+    parameters: SUBMIT_REVIEW_SCHEMA
+  };
+  const allDeclarations = [
     ...REPO_TOOL_DEFINITIONS.map((t) => ({
       name: t.name,
       description: t.description,
       parameters: t.parameters
     })),
-    {
-      name: "submit_review",
-      description: "Submit the final structured code review once all necessary code verification is complete.",
-      parameters: SUBMIT_REVIEW_SCHEMA
-    }
+    submitDecl
   ];
   const contents = [
     {
@@ -1248,13 +1256,8 @@ async function runGeminiReview(params) {
         parts: [{ text: systemPrompt }]
       },
       contents,
-      tools: [{ functionDeclarations }],
-      toolConfig: isFinalTurn ? {
-        functionCallingConfig: {
-          mode: "ANY",
-          allowedFunctionNames: ["submit_review"]
-        }
-      } : {
+      tools: [{ functionDeclarations: isFinalTurn ? [submitDecl] : allDeclarations }],
+      toolConfig: {
         functionCallingConfig: {
           mode: "AUTO"
         }
@@ -1336,6 +1339,11 @@ async function runGeminiReview(params) {
         }
       }
     }));
+    if (turn + 1 === maxToolTurns) {
+      responseParts.push({
+        text: "Tool exploration turn limit reached. Call `submit_review` now with your final structured review."
+      });
+    }
     contents.push({ role: "user", parts: responseParts });
   }
   throw new Error("Gemini review did not produce a final submit_review payload.");

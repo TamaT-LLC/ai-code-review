@@ -64,18 +64,20 @@ export async function runGeminiReview(params: {
   const { apiKey, model, thinkingLevel, systemPrompt, userPrompt, workspaceRoot, maxToolTurns } =
     params;
 
-  const functionDeclarations = [
+  const submitDecl = {
+    name: "submit_review",
+    description:
+      "Submit the final structured code review once all necessary code verification is complete.",
+    parameters: SUBMIT_REVIEW_SCHEMA,
+  };
+
+  const allDeclarations = [
     ...REPO_TOOL_DEFINITIONS.map((t) => ({
       name: t.name,
       description: t.description,
       parameters: t.parameters,
     })),
-    {
-      name: "submit_review",
-      description:
-        "Submit the final structured code review once all necessary code verification is complete.",
-      parameters: SUBMIT_REVIEW_SCHEMA,
-    },
+    submitDecl,
   ];
 
   const contents: Array<{ role: "user" | "model"; parts: unknown[] }> = [
@@ -102,19 +104,12 @@ export async function runGeminiReview(params: {
         parts: [{ text: systemPrompt }],
       },
       contents,
-      tools: [{ functionDeclarations }],
-      toolConfig: isFinalTurn
-        ? {
-            functionCallingConfig: {
-              mode: "ANY",
-              allowedFunctionNames: ["submit_review"],
-            },
-          }
-        : {
-            functionCallingConfig: {
-              mode: "AUTO",
-            },
-          },
+      tools: [{ functionDeclarations: isFinalTurn ? [submitDecl] : allDeclarations }],
+      toolConfig: {
+        functionCallingConfig: {
+          mode: "AUTO",
+        },
+      },
       generationConfig: {
         temperature: 0.2,
         maxOutputTokens: 8192,
@@ -192,7 +187,7 @@ export async function runGeminiReview(params: {
     // Preserve full model parts (including thoughtSignature if present)
     contents.push({ role: "model", parts: modelParts });
 
-    const responseParts = functionCalls.map((fc) => ({
+    const responseParts: Array<Record<string, unknown>> = functionCalls.map((fc) => ({
       functionResponse: {
         name: fc.functionCall.name,
         response: {
@@ -204,6 +199,12 @@ export async function runGeminiReview(params: {
         },
       },
     }));
+
+    if (turn + 1 === maxToolTurns) {
+      responseParts.push({
+        text: "Tool exploration turn limit reached. Call `submit_review` now with your final structured review.",
+      });
+    }
 
     contents.push({ role: "user", parts: responseParts });
   }
