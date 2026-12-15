@@ -1,0 +1,259 @@
+import { execFileSync } from "node:child_process";
+import type { ExtractedDiff } from "./types.ts";
+
+export const REVIEWED_SHA_MARKER_PREFIX = "<!-- ai-review-sha:";
+const REVIEWED_SHA_REGEX = /<!--\s*ai-review-sha:\s*([0-9a-f]{40})\s*-->/i;
+
+const MAX_DIFF_CHARS = 140_000;
+
+/**
+ * Convert a basic glob pattern (`**`, `*`, `?`) to a RegExp matching POSIX relative paths.
+ */
+export function globToRegExp(glob: string): RegExp {
+  const normalized = glob.replace(/^\/+/, "");
+  let regexStr = "^";
+  let i = 0;
+
+  while (i < normalized.length) {
+    const ch = normalized[i];
+    if (ch === "*") {
+      if (normalized[i + 1] === "*") {
+        if (normalized[i + 2] === "/") {
+          regexStr += "(?:.*/)?";
+          i += 3;
+        } else {
+          regexStr += ".*";
+          i += 2;
+        }
+      } else {
+        regexStr += "[^/]*";
+        i += 1;
+      }
+    } else if (ch === "?") {
+      regexStr += "[^/]";
+      i += 1;
+    } else if (ch && ".+^${}()|[]\\".includes(ch)) {
+      regexStr += `\\${ch}`;
+      i += 1;
+    } else {
+      regexStr += ch ?? "";
+      i += 1;
+    }
+  }
+
+  regexStr += "$";
+  return new RegExp(regexStr);
+}
+
+export function isExcludedFile(relPath: string, excludeGlobs: string[]): boolean {
+  const normalized = relPath.replace(/\\/g, "/").replace(/^\.\//, "");
+  const basename = normalized.split("/").pop() ?? normalized;
+
+  for (const glob of excludeGlobs) {
+    const re = globToRegExp(glob);
+    if (re.test(normalized)) return true;
+    // Match bare filename globs (like "pnpm-lock.yaml" or "*.min.js") anywhere in tree
+    if (!glob.includes("/") && re.test(basename)) return true;
+  }
+  return false;
+}
+
+export function extractLastReviewedSha(bodies: string[]): string | null {
+  for (let i = bodies.length - 1; i >= 0; i -= 1) {
+    const body = bodies[i];
+    if (!body) continue;
+    const match = body.match(REVIEWED_SHA_REGEX);
+    if (match?.[1]) {
+      return match[1].toLowerCase();
+    }
+  }
+  return null;
+}
+
+export function formatReviewedShaMarker(sha: string): string {
+  return `${REVIEWED_SHA_MARKER_PREFIX} ${sha} -->`;
+}
+
+/**
+ * Parse a unified diff into valid RIGHT-side line numbers per file and count added/deleted lines.
+ * GitHub's PR Review API rejects inline comments whose line is not part of a diff hunk.
+ */
+export function parseUnifiedDiff(diffText: string): {
+  validRightLinesByFile: Map<string, Set<number>>;
+  addedLines: number;
+  deletedLines: number;
+  filesInDiff: string[];
+} {
+  const validRightLinesByFile = new Map<string, Set<number>>();
+  const filesInDiff: string[] = [];
+  let currentFile: string | null = null;
+  let currentRightLine = 0;
+  let inHunk = false;
+  let addedLines = 0;
+  let deletedLines = 0;
+
+  for (const line of diffText.split(/\r?\n/)) {
+    if (line.startsWith("diff --git ")) {
+      inHunk = false;
+      currentFile = null;
+      continue;
+    }
+
+    if (line.startsWith("+++ ")) {
+      const target = line.slice(4).trim();
+      if (target === "/dev/null") {
+        currentFile = null;
+      } else {
+        const cleanPath = target.startsWith("b/") ? target.slice(2) : target;
+        currentFile = cleanPath;
+        if (!validRightLinesByFile.has(cleanPath)) {
+          validRightLinesByFile.set(cleanPath, new Set<number>());
+          filesInDiff.push(cleanPath);
+        }
+      }
+      continue;
+    }
+
+    if (line.startsWith("@@ ")) {
+      const m = line.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+      if (m?.[1] && currentFile) {
+        currentRightLine = Number.parseInt(m[1], 10);
+        inHunk = true;
+      } else {
+        inHunk = false;
+      }
+      continue;
+    }
+
+    if (!inHunk || !currentFile) continue;
+
+    if (line.startsWith("+")) {
+      validRightLinesByFile.get(currentFile)?.add(currentRightLine);
+      currentRightLine += 1;
+      addedLines += 1;
+    } else if (line.startsWith("-")) {
+      deletedLines += 1;
+    } else if (line.startsWith(" ")) {
+      validRightLinesByFile.get(currentFile)?.add(currentRightLine);
+      currentRightLine += 1;
+    }
+  }
+
+  return { validRightLinesByFile, addedLines, deletedLines, filesInDiff };
+}
+
+/**
+ * Filter a multi-file unified diff string by excluding files that match `excludeGlobs`.
+ */
+export function filterUnifiedDiff(
+  rawDiff: string,
+  excludeGlobs: string[]
+): { filteredDiff: string; includedFiles: string[]; excludedFiles: string[] } {
+  if (!rawDiff.trim()) {
+    return { filteredDiff: "", includedFiles: [], excludedFiles: [] };
+  }
+
+  const sections = rawDiff.split(/(?=^diff --git )/m).filter((s) => s.trim().length > 0);
+  const keptSections: string[] = [];
+  const includedFiles: string[] = [];
+  const excludedFiles: string[] = [];
+
+  for (const section of sections) {
+    const headerMatch = section.match(/^diff --git a\/(.+?) b\/(.+?)$/m);
+    const filePath = headerMatch?.[2] ?? headerMatch?.[1] ?? "";
+    if (!filePath) continue;
+
+    if (isExcludedFile(filePath, excludeGlobs)) {
+      excludedFiles.push(filePath);
+    } else {
+      keptSections.push(section);
+      includedFiles.push(filePath);
+    }
+  }
+
+  return {
+    filteredDiff: keptSections.join("\n"),
+    includedFiles,
+    excludedFiles,
+  };
+}
+
+function gitRefExists(workspaceRoot: string, ref: string): boolean {
+  try {
+    execFileSync("git", ["cat-file", "-e", `${ref}^{commit}`], {
+      cwd: workspaceRoot,
+      stdio: "ignore",
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function extractDiffFromGit(params: {
+  workspaceRoot: string;
+  baseSha: string;
+  headSha: string;
+  previousReviewedSha: string | null;
+  excludeGlobs: string[];
+  forcedFullDiff?: boolean;
+}): ExtractedDiff {
+  const { workspaceRoot, baseSha, headSha, previousReviewedSha, excludeGlobs, forcedFullDiff } =
+    params;
+
+  let mode: "full" | "incremental" = "full";
+  let effectiveBase = baseSha;
+
+  if (
+    !forcedFullDiff &&
+    previousReviewedSha &&
+    previousReviewedSha !== headSha &&
+    gitRefExists(workspaceRoot, previousReviewedSha)
+  ) {
+    mode = "incremental";
+    effectiveBase = previousReviewedSha;
+  }
+
+  // Use two-dot diff when comparing exact commit SHAs so incremental pushes match exact delta
+  const rangeExpr = mode === "incremental" ? `${effectiveBase}..${headSha}` : `${baseSha}...${headSha}`;
+  let rawGitDiff: string;
+  try {
+    rawGitDiff = execFileSync("git", ["diff", "--unified=3", rangeExpr], {
+      cwd: workspaceRoot,
+      encoding: "utf8",
+      maxBuffer: 48 * 1024 * 1024,
+    });
+  } catch {
+    // Fallback to two-dot diff if merge-base is missing in shallow checkout
+    rawGitDiff = execFileSync("git", ["diff", "--unified=3", `${effectiveBase}..${headSha}`], {
+      cwd: workspaceRoot,
+      encoding: "utf8",
+      maxBuffer: 48 * 1024 * 1024,
+    });
+  }
+
+  const { filteredDiff, includedFiles, excludedFiles } = filterUnifiedDiff(
+    rawGitDiff,
+    excludeGlobs
+  );
+
+  const parsed = parseUnifiedDiff(filteredDiff);
+  const truncated = filteredDiff.length > MAX_DIFF_CHARS;
+  const finalDiff = truncated
+    ? `${filteredDiff.slice(0, MAX_DIFF_CHARS)}\n\n... [Diff truncated at ${MAX_DIFF_CHARS} characters]`
+    : filteredDiff;
+
+  return {
+    mode,
+    baseRef: effectiveBase,
+    headRef: headSha,
+    previousReviewedSha: mode === "incremental" ? previousReviewedSha : null,
+    rawDiff: finalDiff,
+    changedFiles: includedFiles,
+    excludedFiles,
+    addedLines: parsed.addedLines,
+    deletedLines: parsed.deletedLines,
+    validRightLinesByFile: parsed.validRightLinesByFile,
+    truncated,
+  };
+}

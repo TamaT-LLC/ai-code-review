@@ -1,0 +1,34 @@
+# TamaT AI Code Review
+
+CodeRabbit 代替として設計された、低コスト・レート制限ゼロの GitHub Actions 向け AI コードレビュー Composite Action です。
+
+## 主な特徴
+
+- **2モデル自動ルーティング（Opus 5.5 × Gemini 4 Neon）**
+  - 初回 PR で中〜大規模（既定 120行以上）または高リスクパス（認証・DB・スキーマ・状態機械・IPC 等）を含む場合 → **`claude-opus-5-5`**（Prompt Caching 有効）
+  - 再 push 時の増分レビュー（`synchronize`）および小規模 PR → **`gemini-4-neon`**（`thinkingLevel: LOW/MEDIUM`）
+  - **自動フォールバック**: Anthropic がクレジット上限（`402` / `429` / Billing Cap）に達した場合、エラー終了せず **`gemini-4-neon`（`thinkingLevel: HIGH`）** に自動切替
+- **増分 Diff 追跡（`<!-- ai-review-sha: ... -->`）**
+  - 2回目以降の push では前回レビュー済みコミットからの増分と未解決スレッドのみを確認し、トークン浪費を削減
+- **既存規約・設定の自動継承**
+  - リポジトリの `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` を自動読み込み
+  - `.ai-review.yaml` に加え、既存の `.coderabbit.yaml` の `reviews.path_filters`（`!glob`）も自動継承
+- **ノイズ抑制＆AI修正連携**
+  - `critical` / `major` のみをインラインコメント（```` ```suggestion ```` 付き）として投稿し、`minor` は折りたたみに格納
+  - 末尾に `🤖 Prompt for AI Agent` とモデル・トークン・推定クレジット消費額を表示
+- **セキュリティ設計**
+  - `pull_request` トリガー限定（Fork PR 自動遮断）、`@ai-review` コメントは `OWNER` / `MEMBER` / `COLLABORATOR` 限定
+  - CI エージェントはシェル実行権限を持たず、ワークスペース内に制限された Read-only ツールのみ利用可能
+
+## クイックスタート
+
+```bash
+./scripts/install-to-repo.sh TamaT-LLC/your-repo --local-path /path/to/your-repo
+```
+
+## PR コメントコマンド
+
+- `@ai-review` — 自動ルーティングで再レビュー
+- `@ai-review opus` — `claude-opus-5-5` を明示指定してレビュー
+- `@ai-review neon` — `gemini-4-neon` を明示指定してレビュー
+- `@ai-review full` — 前回 SHA を無視して PR 全体のフルレビューを実行

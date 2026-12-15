@@ -1,0 +1,21 @@
+{
+  "name": "@tamat-llc/ai-code-review",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-overhead, cost-aware GitHub Actions AI code review engine routing between Claude Opus 5.5 and Gemini 4 Neon.",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "esbuild src/index.ts --bundle --platform=node --format=esm --target=node24 --outfile=dist/index.mjs",
+    "test": "node --test tests/*.test.ts",
+    "check": "pnpm typecheck && pnpm build && pnpm test"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": ["esbuild"]
+  }
+}
