@@ -117,10 +117,6 @@ permissions:
   pull-requests: write
   id-token: write
 
-concurrency:
-  group: ai-review-\${{ github.event.pull_request.number || github.event.issue.number }}
-  cancel-in-progress: true
-
 jobs:
   review:
     name: AI Code Review (Opus / Neon)
@@ -134,15 +130,43 @@ jobs:
         github.event.issue.pull_request &&
         contains(github.event.comment.body, '@ai-review') &&
         contains(fromJson('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))
+    concurrency:
+      group: ai-review-\${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: true
     steps:
-      - name: Checkout PR head
+      - name: Resolve verified PR head (block Fork PRs on issue_comment)
+        id: pr
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        with:
+          script: |
+            if (context.eventName === 'pull_request') {
+              const pr = context.payload.pull_request;
+              core.setOutput('allowed', String(pr.head.repo?.full_name === context.payload.repository.full_name));
+              core.setOutput('head_sha', pr.head.sha);
+              return;
+            }
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: context.payload.issue.number,
+            });
+            const sameRepo = pr.head.repo?.full_name === pr.base.repo.full_name;
+            if (!sameRepo) {
+              core.info('Security guard: skipping @ai-review on external fork PR.');
+            }
+            core.setOutput('allowed', String(sameRepo));
+            core.setOutput('head_sha', pr.head.sha);
+
+      - name: Checkout verified PR head
+        if: steps.pr.outputs.allowed == 'true'
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: \${{ github.event_name == 'issue_comment' && format('refs/pull/{0}/head', github.event.issue.number) || github.event.pull_request.head.sha }}
+          ref: \${{ steps.pr.outputs.head_sha }}
           fetch-depth: 0
           persist-credentials: false
 
       - name: Run AI Code Review
+        if: steps.pr.outputs.allowed == 'true'
         uses: ${ACTION_REF}
         with:
           github_token: \${{ secrets.GITHUB_TOKEN }}
