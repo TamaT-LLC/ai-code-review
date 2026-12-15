@@ -1,6 +1,9 @@
 name = "tamat-ai-review-dashboard"
 main = "src/worker.ts"
 compatibility_date = "2025-02-04"
+routes = [
+  { pattern = "ai-review-dashboard.tamat.jp", custom_domain = true }
+]
 
 [assets]
 directory = "./public"
