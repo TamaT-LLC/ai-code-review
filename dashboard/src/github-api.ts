@@ -273,24 +273,26 @@ export async function inspectSingleRepo(params: {
   const { token, owner, repo, actionRepo, latestSha } = params;
 
   try {
-    const [workflowText, actionsPolicyText, varsRes, secretsRes, prsRes] = await Promise.all([
-      getRepoTextFile(token, owner, repo, ".github/workflows/ai-review.yml"),
-      getRepoTextFile(token, owner, repo, ".github/actions-policy.json"),
-      ghFetch<{ variables: Array<{ name: string; value: string }> }>(
-        token,
-        `/repos/${owner}/${repo}/actions/variables?per_page=100`
-      ).catch(() => ({ data: { variables: [] as Array<{ name: string; value: string }> } })),
-      ghFetch<{ secrets: Array<{ name: string }> }>(
-        token,
-        `/repos/${owner}/${repo}/actions/secrets?per_page=100`
-      ).catch(() => ({ data: { secrets: [] as Array<{ name: string }> } })),
-      ghFetch<Array<{ number: number; html_url: string; head: { sha: string } }>>(
-        token,
-        `/repos/${owner}/${repo}/pulls?state=open&head=${encodeURIComponent(`${owner}:${INSTALL_BRANCH}`)}`
-      ).catch(() => ({
-        data: [] as Array<{ number: number; html_url: string; head: { sha: string } }>,
-      })),
-    ]);
+    const [workflowText, actionsPolicyText, renovateText, varsRes, secretsRes, prsRes] =
+      await Promise.all([
+        getRepoTextFile(token, owner, repo, ".github/workflows/ai-review.yml"),
+        getRepoTextFile(token, owner, repo, ".github/actions-policy.json"),
+        getRepoTextFile(token, owner, repo, "renovate.json"),
+        ghFetch<{ variables: Array<{ name: string; value: string }> }>(
+          token,
+          `/repos/${owner}/${repo}/actions/variables?per_page=100`
+        ).catch(() => ({ data: { variables: [] as Array<{ name: string; value: string }> } })),
+        ghFetch<{ secrets: Array<{ name: string }> }>(
+          token,
+          `/repos/${owner}/${repo}/actions/secrets?per_page=100`
+        ).catch(() => ({ data: { secrets: [] as Array<{ name: string }> } })),
+        ghFetch<Array<{ number: number; html_url: string; head: { sha: string } }>>(
+          token,
+          `/repos/${owner}/${repo}/pulls?state=open&head=${encodeURIComponent(`${owner}:${INSTALL_BRANCH}`)}`
+        ).catch(() => ({
+          data: [] as Array<{ number: number; html_url: string; head: { sha: string } }>,
+        })),
+      ]);
 
     const varMap = new Map<string, string>();
     for (const v of varsRes.data.variables ?? []) {
@@ -298,9 +300,12 @@ export async function inspectSingleRepo(params: {
     }
     const secretSet = new Set((secretsRes.data.secrets ?? []).map((s) => s.name));
 
+    const requiresShaPinning =
+      Boolean(actionsPolicyText) || Boolean(renovateText?.includes("pinGitHubActionDigests"));
+
     const wfInfo = workflowText
       ? inspectInstalledWorkflowContent(workflowText, actionRepo, latestSha, {
-          requiresShaPinning: Boolean(actionsPolicyText),
+          requiresShaPinning,
         })
       : { pinnedRef: null, isUpToDate: false, supportsAuthorFilter: false };
 
@@ -524,13 +529,15 @@ export async function provisionRepoInstallPr(params: {
   await Promise.all(varJobs);
 
   // 3. Build desired workflow & .coderabbit.yaml content
-  const [existingWorkflow, existingCodeRabbit, actionsPolicyText] = await Promise.all([
+  const [existingWorkflow, existingCodeRabbit, actionsPolicyText, renovateText] = await Promise.all([
     getRepoTextFile(token, owner, repo, ".github/workflows/ai-review.yml", defaultBranch),
     getRepoTextFile(token, owner, repo, ".coderabbit.yaml", defaultBranch),
     getRepoTextFile(token, owner, repo, ".github/actions-policy.json", defaultBranch),
+    getRepoTextFile(token, owner, repo, "renovate.json", defaultBranch),
   ]);
 
-  const requiresShaPinning = Boolean(actionsPolicyText);
+  const requiresShaPinning =
+    Boolean(actionsPolicyText) || Boolean(renovateText?.includes("pinGitHubActionDigests"));
   const desiredWorkflow = buildCallerWorkflowYaml({
     actionRepo,
     pinnedSha: requiresShaPinning ? latestSha : "v1",
