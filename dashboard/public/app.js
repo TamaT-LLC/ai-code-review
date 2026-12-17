@@ -1053,6 +1053,10 @@ async function loadDashboard() {
     state.selectedAuthors = new Set(state.people.map((p) => p.login));
 
     $("org-pill").textContent = `Org: ${boot.org}`;
+    if (/^[\w.-]+\/[\w.-]+$/.test(boot.actionRepo || "")) {
+      $("brand-link").href = `https://github.com/${boot.actionRepo}`;
+      $("brand-link").title = `${boot.actionRepo} を GitHub で開く`;
+    }
     $("engine-pill").textContent = `Engine: @v1 (${String(boot.latestEngineSha).slice(0, 7)})`;
     refreshGeminiHeaderState();
     $("user-avatar").src = boot.user.avatarUrl;

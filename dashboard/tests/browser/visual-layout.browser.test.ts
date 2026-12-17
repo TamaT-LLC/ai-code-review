@@ -224,6 +224,21 @@ describe("モーダル", () => {
   }
 });
 
+describe("ヘッダー", () => {
+  test("「TamaT AI Review」はエンジンのリポジトリを新しいタブで開くリンク", async () => {
+    const { ctx, page } = await openApp(1440, "default");
+    const link = page.locator("#brand-link");
+    assert.equal(await link.getAttribute("href"), "https://github.com/TamaT-LLC/ai-code-review");
+    assert.equal(await link.getAttribute("target"), "_blank");
+    assert.match((await link.getAttribute("rel")) ?? "", /noreferrer/);
+    assert.match(await link.textContent(), /TamaT AI Review/);
+    await link.focus();
+    const ring = await page.evaluate(() => getComputedStyle(document.activeElement!).outlineStyle !== "none");
+    assert.ok(ring, "brand link must show a focus ring");
+    await ctx.close();
+  });
+});
+
 describe("フォーカス・キーボード操作", () => {
   test("ボタン・トグルにフォーカスリングが出て、トグルはキーボードで操作できる", async () => {
     const { ctx, page } = await openApp(1440, "default");
