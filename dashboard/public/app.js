@@ -32,20 +32,132 @@ function toast(msg, isError = false) {
   setTimeout(() => box.remove(), 4200);
 }
 
+// ---------------------------------------------------------------------------
+// Auth-aware API layer
+//
+// - Any 401 from the Worker means the sign-in is gone (missing/invalid cookie or the
+//   GitHub token was revoked). The Worker has already cleared the cookie; we show a
+//   single re-login prompt and NEVER auto-redirect (prevents redirect loops) and NEVER
+//   auto-resend the failed request (prevents duplicate writes after re-login).
+// - `session.epoch` is bumped when auth is lost so responses to requests that were
+//   in flight (concurrent 401s, slow successes) are discarded as stale.
+// - 403 / 429 / 5xx / network failures are NOT treated as sign-out; they surface as
+//   retryable (or permission) errors.
+// ---------------------------------------------------------------------------
+const session = { epoch: 0, lost: false };
+
+class ApiError extends Error {
+  constructor(status, body = {}) {
+    super(body.error || (status ? `HTTP ${status}` : "ネットワークエラー"));
+    this.name = "ApiError";
+    this.status = status;
+    this.code = body.code || (status ? `http_${status}` : "network");
+    this.retryable = Boolean(body.retryable);
+    this.retryAfter = typeof body.retryAfter === "number" ? body.retryAfter : null;
+    this.reauth = Boolean(body.reauth) || status === 401;
+    /** Silent errors were already handled globally (auth lost / stale) and must not toast. */
+    this.silent = Boolean(body.silent);
+  }
+}
+
+const AUTH_MESSAGES = {
+  github_token_invalid:
+    "GitHub の認証が無効になりました（トークンの失効・取り消し）。もう一度 GitHub でサインインしてください。",
+  session_invalid: "ログインセッションの有効期限が切れました。もう一度サインインしてください。",
+  session_missing: "ログイン状態が確認できませんでした。もう一度サインインしてください。",
+};
+
+const CALLBACK_MESSAGES = {
+  access_denied: "GitHub でのサインインがキャンセルされました。",
+  state_mismatch: "サインイン手続きの有効期限が切れました。もう一度お試しください。",
+  oauth_exchange_failed: "GitHub との認証コードの交換に失敗しました。もう一度サインインしてください。",
+  token_invalid: "GitHub から有効なトークンを取得できませんでした。もう一度サインインしてください。",
+  not_member: "この GitHub アカウントは組織の有効なメンバーではありません。",
+  membership_pending:
+    "組織への招待がまだ承認されていません。GitHub で招待を承認してから再度サインインしてください。",
+  github_forbidden:
+    "GitHub が組織情報へのアクセスを拒否しました。SSO の認可や OAuth App のアクセス制限を確認してください。",
+  github_unavailable: "GitHub に一時的に接続できませんでした。時間をおいて再度サインインしてください。",
+};
+
+function isAppVisible() {
+  return !$("app-view").classList.contains("hidden");
+}
+
+function closeAllModals() {
+  for (const el of document.querySelectorAll(".modal-backdrop")) {
+    if (el.id !== "reauth-modal") el.classList.add("hidden");
+  }
+}
+
+function handleAuthLost(body = {}) {
+  if (session.lost) return; // concurrent 401s -> show the prompt only once
+  session.lost = true;
+  session.epoch += 1;
+  const message = AUTH_MESSAGES[body.code] || AUTH_MESSAGES.session_missing;
+  closeAllModals();
+
+  if (isAppVisible()) {
+    // In use: keep the page visible for context, block it with a re-login dialog.
+    $("reauth-message").textContent = message;
+    $("reauth-modal").classList.remove("hidden");
+    $("app-view").setAttribute("inert", "");
+    $("reauth-login-btn").focus();
+  } else {
+    // Initial load: fall back to the sign-in screen with an explanation.
+    showLoginView(message, "warn");
+  }
+}
+
 async function api(path, options = {}) {
-  const res = await fetch(path, {
-    ...options,
-    headers: {
-      "content-type": "application/json",
-      "x-requested-with": "tamat-dashboard",
-      ...(options.headers || {}),
-    },
-  });
+  if (session.lost) throw new ApiError(401, { code: "session_lost", silent: true });
+  const epoch = session.epoch;
+  let res;
+  try {
+    res = await fetch(path, {
+      credentials: "same-origin",
+      ...options,
+      headers: {
+        "content-type": "application/json",
+        "x-requested-with": "tamat-dashboard",
+        ...(options.headers || {}),
+      },
+    });
+  } catch {
+    if (epoch !== session.epoch) throw new ApiError(0, { code: "stale_response", silent: true });
+    throw new ApiError(0, {
+      code: "network",
+      retryable: true,
+      error: "サーバーに接続できませんでした。ネットワークを確認して再試行してください。",
+    });
+  }
   const data = await res.json().catch(() => ({}));
+  if (epoch !== session.epoch) {
+    // Response to a request issued before the session was lost: ignore it.
+    throw new ApiError(res.status, { code: "stale_response", silent: true });
+  }
+  if (res.status === 401) {
+    handleAuthLost(data);
+    throw new ApiError(401, { ...data, silent: true });
+  }
   if (!res.ok) {
-    throw new Error(data.error || `HTTP ${res.status}`);
+    throw new ApiError(res.status, data);
   }
   return data;
+}
+
+function describeError(err) {
+  if (err?.code === "github_rate_limited" && err.retryAfter) {
+    return `${err.message}（約 ${err.retryAfter} 秒後に再試行できます）`;
+  }
+  if (err?.retryable) return `${err.message}（再試行できます）`;
+  return err?.message || String(err);
+}
+
+/** Toasts an error unless it was already handled globally (auth lost / stale). */
+function reportError(prefix, err) {
+  if (err?.silent) return;
+  toast(`${prefix}: ${describeError(err)}`, true);
 }
 
 function currentAllowedAuthorsValue() {
@@ -383,6 +495,10 @@ async function inspectReposBatch(repoNames, isInitial = false) {
   renderRepos();
 
   for (let i = 0; i < targets.length; i += 20) {
+    if (session.lost) {
+      for (const n of targets) state.inspecting.delete(n);
+      break;
+    }
     const chunk = targets.slice(i, i + 20);
     try {
       const res = await api("/api/repos/inspect", {
@@ -395,7 +511,7 @@ async function inspectReposBatch(repoNames, isInitial = false) {
       }
     } catch (err) {
       for (const n of chunk) state.inspecting.delete(n);
-      toast(`ステータス取得エラー: ${err.message}`, true);
+      reportError(`ステータス取得エラー`, err);
     }
     if (isInitial && i === 0) {
       deriveAuthorStateFromStatuses();
@@ -444,7 +560,7 @@ async function handleBulkMergePrs() {
       toast(`${okCount} 件マージ完了 / ${failCount} 件はブランチ保護等で手動確認が必要です`, true);
     }
   } catch (err) {
-    toast(`一括マージエラー: ${err.message}`, true);
+    reportError(`一括マージエラー`, err);
   } finally {
     btn.disabled = false;
     updateKpis();
@@ -472,7 +588,7 @@ async function handleInstallRepo(repoName, btn) {
       toast(`${repoName}: ブランチ保護のため導入 PR #${res.prNumber} を作成しました！`);
     }
   } catch (err) {
-    toast(`${repoName} 導入失敗: ${err.message}`, true);
+    reportError(`${repoName} 導入失敗`, err);
   } finally {
     if (btn) btn.disabled = false;
     updateKpis();
@@ -490,7 +606,7 @@ async function handleMergePr(repoName, prNumber, btn) {
     if (res.status) state.statuses.set(repoName, res.status);
     toast(`${repoName}: PR #${prNumber} をマージし、AI コードレビューを有効化しました！`);
   } catch (err) {
-    toast(`${repoName} マージ失敗: ${err.message}`, true);
+    reportError(`${repoName} マージ失敗`, err);
     if (btn) btn.disabled = false;
   }
   updateKpis();
@@ -509,7 +625,7 @@ async function handleToggleRepo(repoName, enabled, inputEl) {
     toast(`${repoName}: 自動レビューを ${enabled ? "ON (稼働中)" : "一時停止"} に切り替えました`);
   } catch (err) {
     inputEl.checked = !enabled;
-    toast(`${repoName} 切替失敗: ${err.message}`, true);
+    reportError(`${repoName} 切替失敗`, err);
   } finally {
     inputEl.disabled = false;
     updateKpis();
@@ -544,7 +660,7 @@ async function handleSyncAuthorsGlobal() {
     }
     toast(`${okCount} 件の導入済みリポジトリへ対象メンバー (${val}) を即時反映しました！`);
   } catch (err) {
-    toast(`一括反映エラー: ${err.message}`, true);
+    reportError(`一括反映エラー`, err);
   } finally {
     btn.disabled = false;
     updateKpis();
@@ -612,7 +728,7 @@ async function handleSaveAndSyncGeminiKey() {
         : "Gemini キーを暗号化保存しました（今後の導入PR作成時に自動配布されます）！"
     );
   } catch (err) {
-    toast(`Gemini キー保存エラー: ${err.message}`, true);
+    reportError(`Gemini キー保存エラー`, err);
   } finally {
     saveBtn.disabled = false;
   }
@@ -657,8 +773,19 @@ function openRepoModal(repoName, currentVal) {
 
 function bindEvents() {
   $("logout-btn").addEventListener("click", async () => {
-    await api("/auth/logout", { method: "POST" });
-    window.location.reload();
+    try {
+      await fetch("/auth/logout", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "x-requested-with": "tamat-dashboard" },
+      });
+    } finally {
+      window.location.assign("/");
+    }
+  });
+
+  $("error-retry-btn").addEventListener("click", () => {
+    loadDashboard();
   });
 
   $("mode-all-btn").addEventListener("click", () => {
@@ -747,6 +874,7 @@ function bindEvents() {
     const targets = [...state.selectedForInstall];
     $("bulk-install-btn").disabled = true;
     for (let i = 0; i < targets.length; i += 3) {
+      if (session.lost) break; // never keep firing writes after the session is gone
       const batch = targets.slice(i, i + 3);
       await Promise.all(batch.map((repoName) => handleInstallRepo(repoName, null)));
     }
@@ -779,31 +907,68 @@ function bindEvents() {
       $("repo-modal").classList.add("hidden");
       renderRepos();
     } catch (err) {
-      toast(`更新失敗: ${err.message}`, true);
+      reportError(`更新失敗`, err);
     } finally {
       $("modal-save").disabled = false;
     }
   });
 }
 
-async function init() {
-  bindEvents();
+function hideAllViews() {
+  for (const id of ["login-view", "loading-view", "error-view", "app-view"]) {
+    $(id).classList.add("hidden");
+  }
+}
 
+function showLoginView(message, tone = "warn") {
+  hideAllViews();
+  const notice = $("login-notice");
+  if (message) {
+    notice.textContent = message;
+    notice.className = `alert-box${tone === "error" ? " alert-error" : ""}`;
+  } else {
+    notice.className = "alert-box hidden";
+  }
+  $("login-view").classList.remove("hidden");
+}
+
+function showErrorView(err) {
+  hideAllViews();
+  const isForbidden = err?.status === 403 || err?.code === "github_forbidden";
+  $("error-title").textContent = isForbidden
+    ? "GitHub の権限が不足しています"
+    : err?.retryable
+      ? "GitHub の情報を読み込めませんでした"
+      : "ダッシュボードを表示できませんでした";
+  $("error-message").textContent = isForbidden
+    ? `${err.message} — 必要な権限（repo / workflow / read:org、SSO 認可）を持つアカウントで再ログインしてください。`
+    : describeError(err);
+  // Permission problems are not fixed by retrying; network/5xx/rate limits are.
+  $("error-retry-btn").classList.toggle("hidden", isForbidden);
+  $("error-relogin-btn").classList.toggle("hidden", !isForbidden);
+  $("error-view").classList.remove("hidden");
+}
+
+let loadInFlight = false;
+
+async function loadDashboard() {
+  if (loadInFlight || session.lost) return;
+  loadInFlight = true;
+  hideAllViews();
+  $("loading-view").classList.remove("hidden");
   try {
     const me = await api("/api/me");
-    $("loading-view").classList.add("hidden");
-
     if (!me.authenticated) {
-      $("login-view").classList.remove("hidden");
-      if (!me.oauthConfigured) {
-        $("oauth-warning").classList.remove("hidden");
-      }
+      showLoginView(
+        me.reason === "session_invalid" ? AUTH_MESSAGES.session_invalid : "",
+        "warn"
+      );
+      if (!me.oauthConfigured) $("oauth-warning").classList.remove("hidden");
       return;
     }
 
-    $("loading-view").classList.remove("hidden");
     const boot = await api("/api/bootstrap");
-    $("loading-view").classList.add("hidden");
+    hideAllViews();
     $("app-view").classList.remove("hidden");
 
     state.org = boot.org;
@@ -812,6 +977,7 @@ async function init() {
     state.serverDefaults = boot.serverDefaults;
     state.people = boot.people || [];
     state.repos = boot.repos || [];
+    state.statuses = new Map();
     state.selectedAuthors = new Set(state.people.map((p) => p.login));
 
     $("org-pill").textContent = `Org: ${boot.org}`;
@@ -832,9 +998,32 @@ async function init() {
       .map((r) => r.name);
     inspectReposBatch(initialTargets, true);
   } catch (err) {
-    $("loading-view").classList.add("hidden");
-    toast(`初期化エラー: ${err.message}`, true);
+    if (err?.silent) return; // auth lost -> login view already shown
+    showErrorView(err);
+  } finally {
+    loadInFlight = false;
   }
+}
+
+function consumeCallbackError() {
+  const params = new URLSearchParams(window.location.search);
+  const code = params.get("auth_error");
+  if (!code) return null;
+  params.delete("auth_error");
+  const qs = params.toString();
+  window.history.replaceState(null, "", `${window.location.pathname}${qs ? `?${qs}` : ""}`);
+  return CALLBACK_MESSAGES[code] || "サインインに失敗しました。もう一度お試しください。";
+}
+
+async function init() {
+  bindEvents();
+  const callbackError = consumeCallbackError();
+  if (callbackError) {
+    // The callback already cleared cookies; do not auto-retry sign-in (no redirect loops).
+    showLoginView(callbackError, "error");
+    return;
+  }
+  await loadDashboard();
 }
 
 init();

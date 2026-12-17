@@ -9,6 +9,7 @@
     "typecheck": "tsc --noEmit",
     "test": "node --test tests/*.test.ts",
     "test:auth": "node --test tests/auth-session.test.ts",
+    "test:e2e:auth": "node --test --test-concurrency=1 tests/browser/auth-recovery.browser.test.ts",
     "mock": "node scripts/mock-server.ts --port 8788"
   },
   "dependencies": {

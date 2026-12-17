@@ -21,6 +21,7 @@
         <p class="subtitle">
           Claude Opus 5.5（キーレス WIF）× Gemini 4 Neon の自動コードレビュー対象メンバー・導入リポジトリ管理コンソール
         </p>
+        <div id="login-notice" class="alert-box hidden" role="alert"></div>
         <div id="oauth-warning" class="alert-box hidden">
           Worker に GitHub OAuth シークレット（<code>GITHUB_CLIENT_ID</code> /
           <code>GITHUB_CLIENT_SECRET</code> / <code>SESSION_SECRET</code>）が未設定です。
@@ -32,10 +33,24 @@
     </main>
 
     <!-- Loading View -->
-    <div id="loading-view" class="loading-screen">
-      <div class="spinner"></div>
+    <div id="loading-view" class="loading-screen" role="status" aria-live="polite">
+      <div class="spinner" aria-hidden="true"></div>
       <p>GitHub Organization 情報を読み込み中...</p>
     </div>
+
+    <!-- Error View (bootstrap failures that are NOT sign-out: 403 / 429 / 5xx / network) -->
+    <main id="error-view" class="login-screen hidden">
+      <div class="login-card" role="alert">
+        <h1 id="error-title">読み込みに失敗しました</h1>
+        <p id="error-message" class="subtitle"></p>
+        <div class="stack-actions">
+          <button id="error-retry-btn" type="button" class="btn btn-primary btn-lg">再試行</button>
+          <a id="error-relogin-btn" href="/auth/login" class="btn btn-secondary btn-lg hidden">
+            別のアカウント / 権限で再ログイン
+          </a>
+        </div>
+      </div>
+    </main>
 
     <!-- Dashboard View -->
     <div id="app-view" class="app-shell hidden">
@@ -236,6 +251,27 @@
           <button id="gemini-modal-save" type="button" class="btn btn-primary">
             保存して全導入リポジトリへ一括配布
           </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Session lost while using the dashboard -->
+    <div
+      id="reauth-modal"
+      class="modal-backdrop hidden"
+      role="alertdialog"
+      aria-modal="true"
+      aria-labelledby="reauth-title"
+      aria-describedby="reauth-message"
+    >
+      <div class="modal-card">
+        <h3 id="reauth-title">再ログインが必要です</h3>
+        <p id="reauth-message" class="panel-desc"></p>
+        <p class="panel-desc">
+          実行中だった操作は自動では再送しません。再ログイン後に状態を確認してから、必要に応じてもう一度実行してください。
+        </p>
+        <div class="modal-footer">
+          <a id="reauth-login-btn" href="/auth/login" class="btn btn-primary">GitHub で再ログイン</a>
         </div>
       </div>
     </div>
