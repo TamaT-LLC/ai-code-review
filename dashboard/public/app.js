@@ -322,6 +322,35 @@ function renderRepos() {
   $("bulk-install-btn").classList.toggle("hidden", state.selectedForInstall.size === 0);
   $("bulk-install-btn").textContent = `⚡ 選択した ${state.selectedForInstall.size} 件を一括導入 / @v1切替`;
 
+  const visibleCount = state.repos.filter((r) => !state.hideArchived || !r.archived).length;
+  $("repo-count").textContent =
+    filtered.length === visibleCount ? `${visibleCount} 件` : `${filtered.length} / ${visibleCount} 件`;
+
+  if (filtered.length === 0) {
+    const tr = document.createElement("tr");
+    tr.className = "empty-row";
+    const td = document.createElement("td");
+    td.colSpan = 6;
+    const box = document.createElement("div");
+    box.className = "empty-state";
+    const title = document.createElement("strong");
+    const hint = document.createElement("span");
+    if (visibleCount === 0) {
+      title.textContent = "表示できるリポジトリがありません";
+      hint.textContent = state.hideArchived
+        ? "Organization にリポジトリがないか、すべてアーカイブ済みです。「アーカイブを非表示」を外すと確認できます。"
+        : "Organization にアクセスできるリポジトリがありません。";
+    } else {
+      title.textContent = "条件に一致するリポジトリはありません";
+      hint.textContent = "検索語やフィルターを変更してください。";
+    }
+    box.append(title, hint);
+    td.appendChild(box);
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
+
   for (const repo of filtered) {
     const st = state.statuses.get(repo.name);
     const isInspecting = state.inspecting.has(repo.name);
@@ -329,9 +358,12 @@ function renderRepos() {
 
     // 1. Checkbox
     const tdCheck = document.createElement("td");
+    tdCheck.className = "col-check";
     const cb = document.createElement("input");
     cb.type = "checkbox";
     cb.disabled = Boolean(st?.workflowInstalled && st?.workflowUpToDate);
+    cb.setAttribute("aria-label", `${repo.name} を一括導入の対象に選択`);
+    if (cb.disabled) cb.title = "最新構成で導入済みのため選択不要です";
     cb.checked = state.selectedForInstall.has(repo.name);
     cb.addEventListener("change", () => {
       if (cb.checked) state.selectedForInstall.add(repo.name);
@@ -342,6 +374,7 @@ function renderRepos() {
 
     // 2. Repo Info
     const tdRepo = document.createElement("td");
+    tdRepo.className = "col-repo";
     const titleRow = document.createElement("div");
     titleRow.className = "repo-title-row";
     const a = document.createElement("a");
@@ -362,11 +395,13 @@ function renderRepos() {
       const desc = document.createElement("div");
       desc.className = "repo-desc";
       desc.textContent = repo.description;
+      desc.title = repo.description;
       tdRepo.appendChild(desc);
     }
 
     // 3. Status
     const tdStatus = document.createElement("td");
+    tdStatus.dataset.label = "ステータス";
     if (!st) {
       tdStatus.innerHTML = `<span class="status-badge status-none">${
         isInspecting ? "確認中..." : "未確認"
@@ -385,6 +420,7 @@ function renderRepos() {
 
     // 4. Auth & Config Pills
     const tdAuth = document.createElement("td");
+    tdAuth.dataset.label = "認証 / 設定";
     if (st && (st.workflowInstalled || st.openInstallPr)) {
       const refTag = document.createElement("span");
       const isV1 = st.pinnedRef === "v1";
@@ -401,24 +437,31 @@ function renderRepos() {
       gem.className = `mini-tag${st.hasGeminiSecret ? " ok" : ""}`;
       gem.textContent = st.hasGeminiSecret ? "Neon ✓" : "Gemini 未設定";
       if (!st.hasGeminiSecret) {
-        gem.style.cursor = "pointer";
-        gem.title = "クリックして Gemini API キーを設定・一括配布";
-        gem.addEventListener("click", openGeminiModal);
+        // Real button so it is reachable by keyboard
+        const gemBtn = document.createElement("button");
+        gemBtn.type = "button";
+        gemBtn.className = "mini-tag mini-tag-action";
+        gemBtn.textContent = gem.textContent;
+        gemBtn.title = "クリックして Gemini API キーを設定・一括配布";
+        gemBtn.addEventListener("click", openGeminiModal);
+        tdAuth.append(refTag, wif, gemBtn);
       }
-      tdAuth.append(refTag, wif, gem);
+      if (st.hasGeminiSecret) tdAuth.append(refTag, wif, gem);
     } else {
       tdAuth.innerHTML = `<span class="kpi-sub">-</span>`;
     }
 
     // 5. Target Authors
     const tdAuthors = document.createElement("td");
+    tdAuthors.dataset.label = "対象メンバー";
     if (st && (st.workflowInstalled || st.openInstallPr)) {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "author-pill-btn";
       const raw = (st.allowedAuthors || "*").trim();
       btn.textContent = raw === "*" ? "全員 (*)" : raw === "none" ? "自動OFF (none)" : raw;
-      btn.title = "クリックしてこのリポジトリの対象メンバーを個別編集";
+      btn.title = `${raw}\nクリックしてこのリポジトリの対象メンバーを個別編集`;
+      btn.setAttribute("aria-label", `${repo.name} の対象メンバー (${raw}) を編集`);
       btn.addEventListener("click", () => openRepoModal(repo.name, raw));
       tdAuthors.appendChild(btn);
     } else {
@@ -428,6 +471,7 @@ function renderRepos() {
     // 6. Actions
     const tdAct = document.createElement("td");
     tdAct.className = "col-actions";
+    tdAct.dataset.label = "操作";
 
     if (!st) {
       const checkBtn = document.createElement("button");
@@ -453,9 +497,7 @@ function renderRepos() {
       tdAct.appendChild(installBtn);
     } else {
       const wrap = document.createElement("div");
-      wrap.style.display = "inline-flex";
-      wrap.style.alignItems = "center";
-      wrap.style.gap = "10px";
+      wrap.className = "action-group";
 
       if (!st.workflowUpToDate) {
         const upgBtn = document.createElement("button");
@@ -471,6 +513,9 @@ function renderRepos() {
       const swInput = document.createElement("input");
       swInput.type = "checkbox";
       swInput.checked = st.enabled;
+      swInput.setAttribute("role", "switch");
+      swInput.setAttribute("aria-label", `${repo.name} の自動レビュー`);
+      sw.title = st.enabled ? "自動レビュー: ON" : "自動レビュー: 一時停止中";
       swInput.addEventListener("change", () =>
         handleToggleRepo(repo.name, swInput.checked, swInput)
       );
@@ -686,8 +731,7 @@ function openGeminiModal() {
     ? `現在の状態: 暗号化保存済み (${mask || "有効"}) — 空欄のまま実行すると未設定リポへ再配布します`
     : "現在の状態: 未設定 — Google AI Studio のキーを貼り付けてください";
   $("gemini-key-input").value = "";
-  $("gemini-modal").classList.remove("hidden");
-  $("gemini-key-input").focus();
+  openModal("gemini-modal", $("gemini-key-input"));
 }
 
 async function handleSaveAndSyncGeminiKey() {
@@ -721,7 +765,7 @@ async function handleSaveAndSyncGeminiKey() {
     const okCount = (res.results || []).filter((r) => r.ok).length;
     refreshGeminiHeaderState();
     renderRepos();
-    $("gemini-modal").classList.add("hidden");
+    closeModal("gemini-modal");
     toast(
       targetRepos.length > 0
         ? `Gemini キーを暗号化保存し、${okCount} 件の導入済みリポジトリへ一括配布しました！`
@@ -732,6 +776,20 @@ async function handleSaveAndSyncGeminiKey() {
   } finally {
     saveBtn.disabled = false;
   }
+}
+
+let modalOpener = null;
+
+function openModal(id, focusEl) {
+  modalOpener = document.activeElement;
+  $(id).classList.remove("hidden");
+  (focusEl || $(id).querySelector("button, input, a"))?.focus();
+}
+
+function closeModal(id) {
+  $(id).classList.add("hidden");
+  if (modalOpener && document.contains(modalOpener)) modalOpener.focus();
+  modalOpener = null;
 }
 
 function openRepoModal(repoName, currentVal) {
@@ -755,6 +813,7 @@ function openRepoModal(repoName, currentVal) {
     b.type = "button";
     b.className = "btn btn-ghost btn-sm";
     b.textContent = `+ ${p.login}`;
+    b.title = p.login;
     b.addEventListener("click", () => {
       const cur = $("modal-authors-input").value.trim();
       if (!cur || cur === "*" || cur === "none") {
@@ -768,7 +827,7 @@ function openRepoModal(repoName, currentVal) {
     picks.appendChild(b);
   }
 
-  $("repo-modal").classList.remove("hidden");
+  openModal("repo-modal", $("modal-authors-input"));
 }
 
 function bindEvents() {
@@ -884,12 +943,25 @@ function bindEvents() {
   $("gemini-settings-btn").addEventListener("click", openGeminiModal);
   $("gemini-banner-btn").addEventListener("click", openGeminiModal);
   $("gemini-modal-cancel").addEventListener("click", () => {
-    $("gemini-modal").classList.add("hidden");
+    closeModal("gemini-modal");
   });
   $("gemini-modal-save").addEventListener("click", handleSaveAndSyncGeminiKey);
 
+  // Escape / backdrop click closes dismissible modals (not the re-login dialog).
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    for (const id of ["repo-modal", "gemini-modal"]) {
+      if (!$(id).classList.contains("hidden")) closeModal(id);
+    }
+  });
+  for (const id of ["repo-modal", "gemini-modal"]) {
+    $(id).addEventListener("click", (e) => {
+      if (e.target === $(id)) closeModal(id);
+    });
+  }
+
   $("modal-cancel").addEventListener("click", () => {
-    $("repo-modal").classList.add("hidden");
+    closeModal("repo-modal");
   });
 
   $("modal-save").addEventListener("click", async () => {
@@ -904,7 +976,7 @@ function bindEvents() {
       const prev = state.statuses.get(state.modalRepo);
       if (prev) state.statuses.set(state.modalRepo, { ...prev, allowedAuthors: val });
       toast(`${state.modalRepo}: 対象メンバーを '${val}' に更新しました`);
-      $("repo-modal").classList.add("hidden");
+      closeModal("repo-modal");
       renderRepos();
     } catch (err) {
       reportError(`更新失敗`, err);
