@@ -8,6 +8,7 @@
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
     "test": "node --test tests/*.test.ts",
+    "test:auth": "node --test tests/auth-session.test.ts",
     "mock": "node scripts/mock-server.ts --port 8788"
   },
   "dependencies": {
