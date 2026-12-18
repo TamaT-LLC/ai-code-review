@@ -21,6 +21,7 @@
         <p class="subtitle">
           Claude Opus 5.5（キーレス WIF）× Gemini 4 Neon の自動コードレビュー対象メンバー・導入リポジトリ管理コンソール
         </p>
+        <div id="login-notice" class="alert-box hidden" role="alert"></div>
         <div id="oauth-warning" class="alert-box hidden">
           Worker に GitHub OAuth シークレット（<code>GITHUB_CLIENT_ID</code> /
           <code>GITHUB_CLIENT_SECRET</code> / <code>SESSION_SECRET</code>）が未設定です。
@@ -32,19 +33,40 @@
     </main>
 
     <!-- Loading View -->
-    <div id="loading-view" class="loading-screen">
-      <div class="spinner"></div>
+    <div id="loading-view" class="loading-screen" role="status" aria-live="polite">
+      <div class="spinner" aria-hidden="true"></div>
       <p>GitHub Organization 情報を読み込み中...</p>
     </div>
+
+    <!-- Error View (bootstrap failures that are NOT sign-out: 403 / 429 / 5xx / network) -->
+    <main id="error-view" class="login-screen hidden">
+      <div class="login-card" role="alert">
+        <h1 id="error-title">読み込みに失敗しました</h1>
+        <p id="error-message" class="subtitle"></p>
+        <div class="stack-actions">
+          <button id="error-retry-btn" type="button" class="btn btn-primary btn-lg">再試行</button>
+          <a id="error-relogin-btn" href="/auth/login" class="btn btn-secondary btn-lg hidden">
+            別のアカウント / 権限で再ログイン
+          </a>
+        </div>
+      </div>
+    </main>
 
     <!-- Dashboard View -->
     <div id="app-view" class="app-shell hidden">
       <header class="topbar">
         <div class="topbar-left">
-          <span class="brand-badge">
+          <a
+            id="brand-link"
+            class="brand-badge"
+            href="https://github.com/TamaT-LLC/ai-code-review"
+            target="_blank"
+            rel="noreferrer"
+            title="AI Code Review エンジンのリポジトリを GitHub で開く"
+          >
             <img src="/logo.png" alt="" class="brand-logo-sm" />
             <span>TamaT AI Review</span>
-          </span>
+          </a>
           <span id="org-pill" class="meta-pill"></span>
           <span id="engine-pill" class="meta-pill mono"></span>
           <button id="gemini-settings-btn" type="button" class="meta-pill meta-pill-btn">
@@ -54,7 +76,7 @@
         <div class="topbar-right">
           <div class="user-chip">
             <img id="user-avatar" src="" alt="" class="avatar-sm" />
-            <span id="user-login"></span>
+            <span id="user-login" class="user-login"></span>
             <span id="user-role" class="role-tag"></span>
           </div>
           <button id="logout-btn" type="button" class="btn btn-ghost btn-sm">ログアウト</button>
@@ -127,6 +149,7 @@
               <input
                 id="add-person-input"
                 type="text"
+                aria-label="GitHub ユーザー名を追加"
                 placeholder="GitHub ユーザー名を追加 (例: external-dev)"
                 autocomplete="off"
               />
@@ -139,7 +162,7 @@
         <section class="panel">
           <div class="panel-header">
             <div>
-              <h2>2. 導入するリポジトリ管理</h2>
+              <h2>2. 導入するリポジトリ管理 <span id="repo-count" class="count-badge"></span></h2>
               <p class="panel-desc">
                 標準で <code>@v1</code> タグ自動追従方式で導入されるため、エンジン更新時の各リポジトリでの PR ローテーションは不要です。ブランチ保護のないリポジトリはワンクリックで即時有効化され、保護ブランチのみ自動で導入 PR を作成します。
               </p>
@@ -162,9 +185,10 @@
               id="repo-search"
               type="search"
               class="search-input"
-              placeholder="リポジトリ名・説明で検索 (例: anyprojects, chintai, Nagi...)"
+              aria-label="リポジトリを検索"
+              placeholder="リポジトリ名・説明で検索"
             />
-            <div id="filter-tabs" class="filter-tabs">
+            <div id="filter-tabs" class="filter-tabs" role="group" aria-label="ステータスで絞り込み">
               <button type="button" data-filter="all" class="tab-btn active">すべて</button>
               <button type="button" data-filter="active" class="tab-btn">稼働中</button>
               <button type="button" data-filter="pending" class="tab-btn">導入PR中</button>
@@ -183,7 +207,10 @@
               <thead>
                 <tr>
                   <th class="col-check">
-                    <input id="select-all-repos" type="checkbox" title="表示中の未導入リポを選択" />
+                    <label class="select-all" title="表示中の未導入リポを選択">
+                      <input id="select-all-repos" type="checkbox" aria-label="表示中の未導入・更新ありリポジトリをすべて選択" />
+                      <span class="select-all-text">表示中の未導入・更新ありをすべて選択</span>
+                    </label>
                   </th>
                   <th>リポジトリ</th>
                   <th>ステータス</th>
@@ -200,13 +227,13 @@
     </div>
 
     <!-- Per-repo author override modal -->
-    <div id="repo-modal" class="modal-backdrop hidden">
+    <div id="repo-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
       <div class="modal-card">
         <h3 id="modal-title">リポジトリ別メンバー設定</h3>
         <p class="panel-desc">
           このリポジトリだけの対象ユーザーを上書きできます（<code>*</code> で全員、カンマ区切りで個別指定）。
         </p>
-        <input id="modal-authors-input" type="text" class="search-input" placeholder="* または TakehiroT,Fuelda" />
+        <input id="modal-authors-input" type="text" class="search-input" aria-label="対象ユーザー" placeholder="* または TakehiroT,Fuelda" />
         <div class="modal-quick-picks" id="modal-quick-picks"></div>
         <div class="modal-footer">
           <button id="modal-cancel" type="button" class="btn btn-ghost">キャンセル</button>
@@ -216,17 +243,18 @@
     </div>
 
     <!-- Gemini Key Bulk Setup Modal -->
-    <div id="gemini-modal" class="modal-backdrop hidden">
+    <div id="gemini-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="gemini-modal-title">
       <div class="modal-card">
-        <h3>🔑 Gemini API キー自動配布 ＆ 一括同期</h3>
+        <h3 id="gemini-modal-title">🔑 Gemini API キー自動配布 ＆ 一括同期</h3>
         <p class="panel-desc">
           <a href="https://aistudio.google.com/api-keys" target="_blank" rel="noreferrer" class="repo-link">Google AI Studio</a>
           の API キーを1回登録すると AES-256-GCM で暗号化保存され、<strong>現在の導入済み・PR作成中リポジトリへ一括配布</strong>されるほか、今後の新規導入時にも自動でセットされます。
         </p>
-        <div id="gemini-current-status" class="meta-pill">状態: 未設定</div>
+        <div id="gemini-current-status" class="status-note">状態: 未設定</div>
         <input
           id="gemini-key-input"
           type="password"
+          aria-label="Gemini API キー"
           class="search-input mono"
           placeholder="AIzaSy... (保存済みのキーを再配布するだけなら空欄でOK)"
           autocomplete="off"
@@ -236,6 +264,27 @@
           <button id="gemini-modal-save" type="button" class="btn btn-primary">
             保存して全導入リポジトリへ一括配布
           </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Session lost while using the dashboard -->
+    <div
+      id="reauth-modal"
+      class="modal-backdrop hidden"
+      role="alertdialog"
+      aria-modal="true"
+      aria-labelledby="reauth-title"
+      aria-describedby="reauth-message"
+    >
+      <div class="modal-card">
+        <h3 id="reauth-title">再ログインが必要です</h3>
+        <p id="reauth-message" class="panel-desc"></p>
+        <p class="panel-desc">
+          実行中だった操作は自動では再送しません。再ログイン後に状態を確認してから、必要に応じてもう一度実行してください。
+        </p>
+        <div class="modal-footer">
+          <a id="reauth-login-btn" href="/auth/login" class="btn btn-primary">GitHub で再ログイン</a>
         </div>
       </div>
     </div>
