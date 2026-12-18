@@ -8,12 +8,14 @@ import {
 } from "./crypto.ts";
 import {
   GitHubApiError,
+  OrgMembershipError,
   fetchLatestEngineSha,
   inspectSingleRepo,
   listOrgPeople,
   listOrgRepos,
   mergeInstallPr,
   provisionRepoInstallPr,
+  rethrowIfAuthFailure,
   runWithConcurrency,
   upsertRepoSecret,
   upsertRepoVariable,
@@ -106,34 +108,153 @@ function buildCookieHeader(
   return parts.join("; ");
 }
 
-async function authenticateRequest(
-  request: Request,
-  env: Env,
-  url: URL
-): Promise<SessionData | null> {
+type AuthResult =
+  | { sess: SessionData; reason?: undefined }
+  | { sess: null; reason: "missing" | "invalid" };
+
+async function authenticateRequest(request: Request, env: Env, url: URL): Promise<AuthResult> {
   if (isLocalhostUrl(url) && env.LOCAL_DEV_GH_TOKEN) {
     try {
       const member = await verifyOrgMember(env.LOCAL_DEV_GH_TOKEN, env.ALLOWED_GITHUB_ORG);
       return {
-        token: env.LOCAL_DEV_GH_TOKEN,
-        login: member.login,
-        name: member.name,
-        avatarUrl: member.avatarUrl,
-        role: member.role,
-        exp: Date.now() + SESSION_TTL_MS,
+        sess: {
+          token: env.LOCAL_DEV_GH_TOKEN,
+          login: member.login,
+          name: member.name,
+          avatarUrl: member.avatarUrl,
+          role: member.role,
+          exp: Date.now() + SESSION_TTL_MS,
+        },
       };
-    } catch {
-      return null;
+    } catch (err) {
+      // Only a rejected token / non-member means "not signed in"; outages must surface as retryable.
+      if (err instanceof OrgMembershipError) return { sess: null, reason: "invalid" };
+      rethrowIfAuthFailure(err);
+      throw err;
     }
   }
 
-  if (!env.SESSION_SECRET) return null;
+  if (!env.SESSION_SECRET) return { sess: null, reason: "missing" };
   const cookies = parseCookies(request.headers.get("cookie"));
   const raw = cookies[SESSION_COOKIE];
-  if (!raw) return null;
+  if (!raw) return { sess: null, reason: "missing" };
   const sess = await decryptSessionCookie(raw, env.SESSION_SECRET);
-  if (!sess || sess.v !== REQUIRED_SESSION_VERSION) return null;
-  return sess;
+  if (!sess || sess.v !== REQUIRED_SESSION_VERSION) return { sess: null, reason: "invalid" };
+  return { sess };
+}
+
+/** Machine-readable codes the frontend branches on (never parse human text). */
+export type ApiErrorCode =
+  | "session_missing"
+  | "session_invalid"
+  | "github_token_invalid"
+  | "github_forbidden"
+  | "github_rate_limited"
+  | "github_unavailable"
+  | "github_not_found"
+  | "github_error"
+  | "csrf_missing"
+  | "not_found"
+  | "internal_error";
+
+function clearSessionCookieHeader(secure: boolean): string {
+  return buildCookieHeader(SESSION_COOKIE, "", 0, secure);
+}
+
+/**
+ * 401 that tells the client "your sign-in is gone, send the user to /auth/login".
+ * Always clears the session cookie so a stale/revoked token can never be replayed.
+ */
+function reauthResponse(code: ApiErrorCode, message: string, secure: boolean): Response {
+  return jsonResponse(
+    { error: message, code, reauth: true, retryable: false, loginUrl: "/auth/login" },
+    401,
+    { "set-cookie": clearSessionCookieHeader(secure) }
+  );
+}
+
+export function errorToResponse(err: unknown, secure: boolean): Response {
+  if (err instanceof GitHubApiError) {
+    switch (err.kind) {
+      case "auth":
+        return reauthResponse(
+          "github_token_invalid",
+          "GitHub の認証が無効になりました（トークン失効または取り消し）。再ログインしてください。",
+          secure
+        );
+      case "rate_limited": {
+        const retryAfter = err.retryAfterSec ?? 60;
+        return jsonResponse(
+          {
+            error: "GitHub API のレート制限に達しました。しばらく待ってから再試行してください。",
+            code: "github_rate_limited",
+            retryable: true,
+            retryAfter,
+          },
+          429,
+          { "retry-after": String(retryAfter) }
+        );
+      }
+      case "forbidden":
+        return jsonResponse(
+          { error: err.message, code: "github_forbidden", retryable: false },
+          403
+        );
+      case "unavailable":
+        return jsonResponse(
+          {
+            error: "GitHub に一時的に接続できません。時間をおいて再試行してください。",
+            code: "github_unavailable",
+            retryable: true,
+          },
+          502
+        );
+      case "not_found":
+        return jsonResponse({ error: err.message, code: "github_not_found", retryable: false }, 404);
+      default: {
+        // Never forward an upstream 401 here; auth was handled above.
+        const status = err.status >= 400 && err.status < 600 && err.status !== 401 ? err.status : 500;
+        return jsonResponse(
+          { error: err.message, code: "github_error", retryable: status >= 500 },
+          status
+        );
+      }
+    }
+  }
+  return jsonResponse(
+    { error: (err as Error)?.message || "Internal error", code: "internal_error", retryable: true },
+    500
+  );
+}
+
+type CallbackErrorCode =
+  | "access_denied"
+  | "state_mismatch"
+  | "oauth_exchange_failed"
+  | "token_invalid"
+  | "not_member"
+  | "membership_pending"
+  | "github_forbidden"
+  | "github_unavailable";
+
+function callbackErrorRedirect(code: CallbackErrorCode, secure: boolean): Response {
+  const headers = new Headers({ location: `/?auth_error=${code}` });
+  headers.append("set-cookie", buildCookieHeader(OAUTH_STATE_COOKIE, "", 0, secure));
+  headers.append("set-cookie", clearSessionCookieHeader(secure));
+  return new Response(null, { status: 302, headers });
+}
+
+/** Maps a verifyOrgMember() failure during OAuth callback to a precise reason (not always "not a member"). */
+export function classifyCallbackError(err: unknown): CallbackErrorCode {
+  if (err instanceof OrgMembershipError) {
+    return err.reason === "pending" ? "membership_pending" : "not_member";
+  }
+  if (err instanceof GitHubApiError) {
+    if (err.kind === "auth") return "token_invalid";
+    if (err.kind === "forbidden") return "github_forbidden";
+    return "github_unavailable"; // rate limit, 5xx, network
+  }
+  return "github_unavailable";
 }
 
 function verifyCsrfHeader(request: Request): boolean {
@@ -184,38 +305,43 @@ export default {
         const state = url.searchParams.get("state") || "";
         const cookies = parseCookies(request.headers.get("cookie"));
 
+        if (url.searchParams.get("error") === "access_denied") {
+          return callbackErrorRedirect("access_denied", secureCookie);
+        }
         if (!code || !state || cookies[OAUTH_STATE_COOKIE] !== state) {
-          return new Response("Invalid OAuth state. Please try signing in again.", { status: 400 });
+          return callbackErrorRedirect("state_mismatch", secureCookie);
         }
 
-        const tokenRes = await fetch("https://github.com/login/oauth/access_token", {
-          method: "POST",
-          headers: {
-            accept: "application/json",
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({
-            client_id: env.GITHUB_CLIENT_ID,
-            client_secret: env.GITHUB_CLIENT_SECRET,
-            code,
-          }),
-        });
-
-        const tokenJson = (await tokenRes.json()) as { access_token?: string; error?: string };
-        if (!tokenJson.access_token) {
-          return new Response(`GitHub OAuth exchange failed: ${tokenJson.error ?? "unknown"}`, {
-            status: 401,
+        let tokenJson: { access_token?: string; error?: string };
+        try {
+          const tokenRes = await fetch("https://github.com/login/oauth/access_token", {
+            method: "POST",
+            headers: {
+              accept: "application/json",
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({
+              client_id: env.GITHUB_CLIENT_ID,
+              client_secret: env.GITHUB_CLIENT_SECRET,
+              code,
+            }),
           });
+          if (tokenRes.status >= 500 || tokenRes.status === 429) {
+            return callbackErrorRedirect("github_unavailable", secureCookie);
+          }
+          tokenJson = (await tokenRes.json()) as { access_token?: string; error?: string };
+        } catch {
+          return callbackErrorRedirect("github_unavailable", secureCookie);
+        }
+        if (!tokenJson.access_token) {
+          return callbackErrorRedirect("oauth_exchange_failed", secureCookie);
         }
 
         let member: { login: string; name: string; avatarUrl: string; role: string };
         try {
           member = await verifyOrgMember(tokenJson.access_token, org);
-        } catch {
-          return new Response(
-            `Access denied: Your GitHub account is not an active member of ${org}.`,
-            { status: 403 }
-          );
+        } catch (err) {
+          return callbackErrorRedirect(classifyCallbackError(err), secureCookie);
         }
 
         const sessionPayload: SessionData = {
@@ -239,24 +365,25 @@ export default {
       }
 
       if (url.pathname === "/auth/logout" && request.method === "POST") {
-        return jsonResponse(
-          { ok: true },
-          200,
-          { "set-cookie": buildCookieHeader(SESSION_COOKIE, "", 0, secureCookie) }
-        );
+        return jsonResponse({ ok: true }, 200, { "set-cookie": clearSessionCookieHeader(secureCookie) });
       }
 
       // --- API Routes ---
       if (url.pathname === "/api/me" && request.method === "GET") {
-        const sess = await authenticateRequest(request, env, url);
+        const { sess, reason } = await authenticateRequest(request, env, url);
         if (!sess) {
-          return jsonResponse({
-            authenticated: false,
-            org,
-            oauthConfigured: Boolean(
-              env.GITHUB_CLIENT_ID && env.GITHUB_CLIENT_SECRET && env.SESSION_SECRET
-            ),
-          });
+          return jsonResponse(
+            {
+              authenticated: false,
+              org,
+              reason: reason === "invalid" ? "session_invalid" : "session_missing",
+              oauthConfigured: Boolean(
+                env.GITHUB_CLIENT_ID && env.GITHUB_CLIENT_SECRET && env.SESSION_SECRET
+              ),
+            },
+            200,
+            reason === "invalid" ? { "set-cookie": clearSessionCookieHeader(secureCookie) } : undefined
+          );
         }
         return jsonResponse({
           authenticated: true,
@@ -271,12 +398,18 @@ export default {
       }
 
       if (url.pathname.startsWith("/api/")) {
-        const sess = await authenticateRequest(request, env, url);
+        const { sess, reason } = await authenticateRequest(request, env, url);
         if (!sess) {
-          return jsonResponse({ error: "Unauthorized" }, 401);
+          return reason === "invalid"
+            ? reauthResponse(
+                "session_invalid",
+                "セッションの有効期限が切れたか無効です。再ログインしてください。",
+                secureCookie
+              )
+            : reauthResponse("session_missing", "ログインが必要です。", secureCookie);
         }
         if (request.method !== "GET" && !verifyCsrfHeader(request)) {
-          return jsonResponse({ error: "Missing CSRF header" }, 403);
+          return jsonResponse({ error: "Missing CSRF header", code: "csrf_missing", retryable: false }, 403);
         }
 
         if (url.pathname === "/api/bootstrap" && request.method === "GET") {
@@ -339,6 +472,7 @@ export default {
               await upsertRepoSecret(sess.token, org, repoName, "GEMINI_API_KEY", activeKey);
               return { repo: repoName, ok: true };
             } catch (err) {
+              rethrowIfAuthFailure(err);
               return { repo: repoName, ok: false, error: (err as Error).message };
             }
           });
@@ -434,6 +568,7 @@ export default {
               });
               return { repo: item.repo, ok: true, status };
             } catch (err) {
+              rethrowIfAuthFailure(err);
               return { repo: item.repo, ok: false, error: (err as Error).message };
             }
           });
@@ -498,6 +633,7 @@ export default {
               );
               return { repo: repoName, ok: true };
             } catch (err) {
+              rethrowIfAuthFailure(err);
               return { repo: repoName, ok: false, error: (err as Error).message };
             }
           });
@@ -505,14 +641,13 @@ export default {
           return jsonResponse({ allowedAuthors: value, results });
         }
 
-        return jsonResponse({ error: "Not Found" }, 404);
+        return jsonResponse({ error: "Not Found", code: "not_found", retryable: false }, 404);
       }
 
       // Delegate everything else to Cloudflare Static Assets (`dashboard/public`)
       return env.ASSETS.fetch(request);
     } catch (err) {
-      const status = err instanceof GitHubApiError ? err.status : 500;
-      return jsonResponse({ error: (err as Error).message }, status);
+      return errorToResponse(err, secureCookie);
     }
   },
 };

@@ -51,13 +51,76 @@ export interface ProvisionDefaults {
 
 const INSTALL_BRANCH = "ci/add-ai-code-review";
 
+export type GitHubErrorKind =
+  | "auth" // 401: token revoked / expired / "Bad credentials" -> session must be discarded
+  | "forbidden" // 403 without rate-limit markers: missing scope / repo permission / SSO
+  | "rate_limited" // 429, or 403 with rate-limit markers -> retry later
+  | "not_found"
+  | "unavailable" // 5xx or network failure -> retryable
+  | "other";
+
 export class GitHubApiError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  kind: GitHubErrorKind;
+  retryAfterSec: number | null;
+  constructor(
+    status: number,
+    message: string,
+    opts: { kind?: GitHubErrorKind; retryAfterSec?: number | null } = {}
+  ) {
     super(message);
     this.name = "GitHubApiError";
     this.status = status;
+    this.kind = opts.kind ?? classifyStatus(status);
+    this.retryAfterSec = opts.retryAfterSec ?? null;
   }
+}
+
+function classifyStatus(status: number): GitHubErrorKind {
+  if (status === 401) return "auth";
+  if (status === 403) return "forbidden";
+  if (status === 429) return "rate_limited";
+  if (status === 404) return "not_found";
+  if (status >= 500) return "unavailable";
+  return "other";
+}
+
+/** True when GitHub rejected the token itself (revoked, expired, "Bad credentials"). */
+export function isGitHubAuthFailure(err: unknown): err is GitHubApiError {
+  return err instanceof GitHubApiError && err.kind === "auth";
+}
+
+/**
+ * Re-throws errors that must never be downgraded to "degraded data" by best-effort
+ * fallbacks. A revoked token has to surface as a 401 so the session gets discarded.
+ */
+export function rethrowIfAuthFailure(err: unknown): void {
+  if (isGitHubAuthFailure(err)) throw err;
+}
+
+function parseRetryAfter(res: Response): number | null {
+  const ra = res.headers.get("retry-after");
+  if (ra && /^\d+$/.test(ra.trim())) return Number(ra.trim());
+  const reset = res.headers.get("x-ratelimit-reset");
+  if (reset && /^\d+$/.test(reset.trim())) {
+    return Math.max(0, Number(reset.trim()) - Math.floor(Date.now() / 1000));
+  }
+  return null;
+}
+
+function classifyResponse(res: Response, body: string): GitHubErrorKind {
+  if (res.status === 403 || res.status === 429) {
+    const remaining = res.headers.get("x-ratelimit-remaining");
+    if (
+      res.status === 429 ||
+      remaining === "0" ||
+      res.headers.has("retry-after") ||
+      /rate limit/i.test(body)
+    ) {
+      return "rate_limited";
+    }
+  }
+  return classifyStatus(res.status);
 }
 
 async function ghFetch<T>(
@@ -65,16 +128,25 @@ async function ghFetch<T>(
   path: string,
   init?: RequestInit
 ): Promise<{ status: number; data: T }> {
-  const res = await fetch(`https://api.github.com${path}`, {
-    ...init,
-    headers: {
-      accept: "application/vnd.github+json",
-      authorization: `Bearer ${token}`,
-      "x-github-api-version": "2022-11-28",
-      "user-agent": "tamat-ai-review-dashboard",
-      ...(init?.headers ?? {}),
-    },
-  });
+  let res: Response;
+  try {
+    res = await fetch(`https://api.github.com${path}`, {
+      ...init,
+      headers: {
+        accept: "application/vnd.github+json",
+        authorization: `Bearer ${token}`,
+        "x-github-api-version": "2022-11-28",
+        "user-agent": "tamat-ai-review-dashboard",
+        ...(init?.headers ?? {}),
+      },
+    });
+  } catch (err) {
+    throw new GitHubApiError(
+      502,
+      `GitHub API ${init?.method ?? "GET"} ${path} network error: ${(err as Error).message}`,
+      { kind: "unavailable" }
+    );
+  }
 
   if (res.status === 204) {
     return { status: 204, data: undefined as T };
@@ -82,13 +154,29 @@ async function ghFetch<T>(
 
   const text = await res.text();
   if (!res.ok) {
+    const kind = classifyResponse(res, text);
     throw new GitHubApiError(
       res.status,
-      `GitHub API ${init?.method ?? "GET"} ${path} failed (${res.status}): ${text.slice(0, 400)}`
+      `GitHub API ${init?.method ?? "GET"} ${path} failed (${res.status}): ${text.slice(0, 400)}`,
+      { kind, retryAfterSec: kind === "rate_limited" ? parseRetryAfter(res) : null }
     );
   }
 
   return { status: res.status, data: (text ? JSON.parse(text) : undefined) as T };
+}
+
+/** Raised only when GitHub positively reports that the viewer is not an active org member. */
+export class OrgMembershipError extends Error {
+  reason: "not_member" | "pending";
+  constructor(org: string, reason: "not_member" | "pending") {
+    super(
+      reason === "pending"
+        ? `${org} への招待がまだ承認されていません。`
+        : `Active membership in ${org} is required.`
+    );
+    this.name = "OrgMembershipError";
+    this.reason = reason;
+  }
 }
 
 export async function verifyOrgMember(
@@ -101,13 +189,22 @@ export async function verifyOrgMember(
     avatar_url: string;
   }>(token, "/user");
 
-  const { data: membership } = await ghFetch<{
-    state: string;
-    role: string;
-  }>(token, `/orgs/${encodeURIComponent(org)}/memberships/${encodeURIComponent(user.login)}`);
+  let membership: { state: string; role: string };
+  try {
+    ({ data: membership } = await ghFetch<{ state: string; role: string }>(
+      token,
+      `/orgs/${encodeURIComponent(org)}/memberships/${encodeURIComponent(user.login)}`
+    ));
+  } catch (err) {
+    // 404 = not a member (GitHub hides org membership from non-members).
+    if (err instanceof GitHubApiError && err.kind === "not_found") {
+      throw new OrgMembershipError(org, "not_member");
+    }
+    throw err;
+  }
 
   if (membership.state !== "active") {
-    throw new GitHubApiError(403, `Active membership in ${org} is required.`);
+    throw new OrgMembershipError(org, membership.state === "pending" ? "pending" : "not_member");
   }
 
   return {
@@ -125,7 +222,8 @@ export async function fetchLatestEngineSha(token: string, actionRepo: string): P
       `/repos/${actionRepo}/commits/main`
     );
     return data.sha;
-  } catch {
+  } catch (err) {
+    rethrowIfAuthFailure(err);
     return "v1";
   }
 }
@@ -196,7 +294,8 @@ export async function listOrgPeople(token: string, org: string): Promise<GitHubP
         });
       }
     }
-  } catch {
+  } catch (err) {
+    rethrowIfAuthFailure(err);
     // Also discover recent PR authors in the org so non-admin users still see collaborators
     try {
       const { data: prs } = await ghFetch<{
@@ -217,8 +316,9 @@ export async function listOrgPeople(token: string, org: string): Promise<GitHubP
           });
         }
       }
-    } catch {
-      // ignore fallback search errors
+    } catch (err) {
+      rethrowIfAuthFailure(err);
+      // ignore other fallback search errors
     }
   }
 
@@ -281,17 +381,24 @@ export async function inspectSingleRepo(params: {
         ghFetch<{ variables: Array<{ name: string; value: string }> }>(
           token,
           `/repos/${owner}/${repo}/actions/variables?per_page=100`
-        ).catch(() => ({ data: { variables: [] as Array<{ name: string; value: string }> } })),
+        ).catch((err) => {
+          rethrowIfAuthFailure(err);
+          return { data: { variables: [] as Array<{ name: string; value: string }> } };
+        }),
         ghFetch<{ secrets: Array<{ name: string }> }>(
           token,
           `/repos/${owner}/${repo}/actions/secrets?per_page=100`
-        ).catch(() => ({ data: { secrets: [] as Array<{ name: string }> } })),
+        ).catch((err) => {
+          rethrowIfAuthFailure(err);
+          return { data: { secrets: [] as Array<{ name: string }> } };
+        }),
         ghFetch<Array<{ number: number; html_url: string; head: { sha: string } }>>(
           token,
           `/repos/${owner}/${repo}/pulls?state=open&head=${encodeURIComponent(`${owner}:${INSTALL_BRANCH}`)}`
-        ).catch(() => ({
-          data: [] as Array<{ number: number; html_url: string; head: { sha: string } }>,
-        })),
+        ).catch((err) => {
+          rethrowIfAuthFailure(err);
+          return { data: [] as Array<{ number: number; html_url: string; head: { sha: string } }> };
+        }),
       ]);
 
     const varMap = new Map<string, string>();
@@ -335,6 +442,7 @@ export async function inspectSingleRepo(params: {
         : null,
     };
   } catch (err) {
+    rethrowIfAuthFailure(err);
     return {
       repo,
       workflowInstalled: false,
@@ -358,12 +466,20 @@ export async function runWithConcurrency<T, R>(
 ): Promise<R[]> {
   const results = new Array<R>(items.length);
   let cursor = 0;
+  let failed = false;
 
   const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
-    while (cursor < items.length) {
+    while (cursor < items.length && !failed) {
       const idx = cursor;
       cursor += 1;
-      results[idx] = await worker(items[idx]!);
+      try {
+        results[idx] = await worker(items[idx]!);
+      } catch (err) {
+        // Stop handing out new items (e.g. after a revoked token) instead of
+        // hammering GitHub with requests that are certain to fail.
+        failed = true;
+        throw err;
+      }
     }
   });
 
@@ -638,7 +754,8 @@ export async function provisionRepoInstallPr(params: {
         await ghFetch(token, `/repos/${owner}/${repo}/git/refs/heads/${INSTALL_BRANCH}`, {
           method: "DELETE",
         });
-      } catch {
+      } catch (err) {
+        rethrowIfAuthFailure(err);
         // ignore if install branch did not exist
       }
 
@@ -646,6 +763,7 @@ export async function provisionRepoInstallPr(params: {
     } catch (err) {
       if (
         !(err instanceof GitHubApiError) ||
+        err.kind === "rate_limited" ||
         ![403, 409, 422].includes(err.status)
       ) {
         throw err;
@@ -734,7 +852,8 @@ export async function mergeInstallPr(params: {
     await ghFetch(token, `/repos/${owner}/${repo}/git/refs/heads/${INSTALL_BRANCH}`, {
       method: "DELETE",
     });
-  } catch {
+  } catch (err) {
+    rethrowIfAuthFailure(err);
     // ignore if GitHub auto-deletes head branches
   }
 }
