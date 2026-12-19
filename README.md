@@ -2,6 +2,10 @@
 
 CodeRabbit 代替として設計された、低コスト・レート制限ゼロの GitHub Actions 向け AI コードレビュー Composite Action です。
 
+| 初回・高リスク変更（`claude-opus-5-5` へ自動振分） | 再 push 増分レビュー（`gemini-4-neon` へ自動振分） |
+| --- | --- |
+| ![Opus 5.5 による初回フルレビュー出力](docs/images/review-opus.png) | ![Gemini 4 Neon による増分レビュー出力](docs/images/review-neon.png) |
+
 ## 主な特徴
 
 - **2モデル自動ルーティング（Opus 5.5 × Gemini 4 Neon）**
