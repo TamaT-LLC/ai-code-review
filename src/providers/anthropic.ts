@@ -87,10 +87,10 @@ export async function runAnthropicReview(params: {
   let toolTurnsUsed = 0;
 
   for (let turn = 0; turn <= maxToolTurns; turn += 1) {
-    const isFinalTurn = turn === maxToolTurns;
-
-    // Frontier thinking models (such as claude-opus-5-5) reject forced tool_choice ("tool" / "any").
-    // Always keep tool_choice: "auto", and on the final turn expose only `submit_review`.
+    // Keep `system` and `tools` strictly identical across all turns!
+    // Claude 5.6 adaptive thinking cryptographically binds `thinking` block signatures
+    // to the exact conversation prefix (including `tools`); mutating `tools` on the
+    // final turn invalidates prior `thinking` block signatures with HTTP 400.
     const body: Record<string, unknown> = {
       model,
       max_tokens: 8192,
@@ -101,7 +101,7 @@ export async function runAnthropicReview(params: {
           cache_control: { type: "ephemeral" },
         },
       ],
-      tools: isFinalTurn ? [submitTool] : allTools,
+      tools: allTools,
       tool_choice: { type: "auto" },
       messages,
     };

@@ -124,13 +124,13 @@ export async function runOpenAiReview(params: {
   for (let turn = 0; turn <= maxToolTurns; turn += 1) {
     const isFinalTurn = turn === maxToolTurns;
 
-    // GPT-6 Astra requires `/v1/responses` with flat function tools and `tool_choice: "auto"`
+    // Keep `tools` identical across turns to preserve prefix caching & reasoning state
     const requestBody: Record<string, unknown> = {
       model,
       instructions: systemPrompt,
       input: currentInput,
       reasoning: { effort: reasoningEffort },
-      tools: isFinalTurn ? [submitTool] : allTools,
+      tools: allTools,
       tool_choice: "auto",
       max_output_tokens: 8192,
     };
@@ -189,7 +189,7 @@ export async function runOpenAiReview(params: {
     // Execute read-only exploration tools if requested and turns remain
     if (fnCalls.length > 0 && !isFinalTurn) {
       toolTurnsUsed += 1;
-      const toolOutputs = fnCalls.map((call) => {
+      const toolOutputs: Array<Record<string, unknown>> = fnCalls.map((call) => {
         let parsedArgs: Record<string, unknown> = {};
         try {
           parsedArgs = JSON.parse(call.arguments || "{}") as Record<string, unknown>;
@@ -202,6 +202,13 @@ export async function runOpenAiReview(params: {
           output: executeReadOnlyTool(workspaceRoot, call.name, parsedArgs),
         };
       });
+      if (turn + 1 === maxToolTurns) {
+        toolOutputs.push({
+          role: "user",
+          content:
+            "Tool exploration turn limit reached. Call `submit_review` now with your final structured review.",
+        });
+      }
       currentInput = toolOutputs;
       continue;
     }

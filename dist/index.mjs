@@ -1287,7 +1287,6 @@ async function runAnthropicReview(params) {
   let totalOutput = 0;
   let toolTurnsUsed = 0;
   for (let turn = 0; turn <= maxToolTurns; turn += 1) {
-    const isFinalTurn = turn === maxToolTurns;
     const body = {
       model,
       max_tokens: 8192,
@@ -1298,7 +1297,7 @@ async function runAnthropicReview(params) {
           cache_control: { type: "ephemeral" }
         }
       ],
-      tools: isFinalTurn ? [submitTool] : allTools,
+      tools: allTools,
       tool_choice: { type: "auto" },
       messages
     };
@@ -1692,7 +1691,7 @@ async function runOpenAiReview(params) {
       instructions: systemPrompt,
       input: currentInput,
       reasoning: { effort: reasoningEffort },
-      tools: isFinalTurn ? [submitTool] : allTools,
+      tools: allTools,
       tool_choice: "auto",
       max_output_tokens: 8192
     };
@@ -1754,6 +1753,12 @@ async function runOpenAiReview(params) {
           output: executeReadOnlyTool(workspaceRoot, call.name, parsedArgs)
         };
       });
+      if (turn + 1 === maxToolTurns) {
+        toolOutputs.push({
+          role: "user",
+          content: "Tool exploration turn limit reached. Call `submit_review` now with your final structured review."
+        });
+      }
       currentInput = toolOutputs;
       continue;
     }
