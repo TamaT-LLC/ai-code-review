@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { loadRepoConfig } from "./config-loader.ts";
+import { mergeCrossReviewResults } from "./cross-merger.ts";
 import { extractDiffFromGit } from "./diff-extractor.ts";
 import {
   buildPullRequestReviewPayload,
@@ -18,6 +19,13 @@ import {
   type AnthropicAuthConfig,
 } from "./providers/anthropic-auth.ts";
 import { runGeminiReview } from "./providers/gemini.ts";
+import { runOpenAiReview } from "./providers/openai.ts";
+import {
+  hasOpenAiAuthConfigured,
+  parseOpenAiAuthFromEnv,
+  resolveOpenAiAuth,
+  type OpenAiAuthConfig,
+} from "./providers/openai-auth.ts";
 import { decideModelRoute, isFallbackEligibleError, parseCommentCommand } from "./router.ts";
 import type { ProviderRunResult, RouteTarget, TriggerContext } from "./types.ts";
 
@@ -130,6 +138,7 @@ async function resolveTriggerContext(
 async function executeTarget(params: {
   target: RouteTarget;
   anthropicAuth: AnthropicAuthConfig;
+  openAiAuth: OpenAiAuthConfig;
   geminiApiKey: string;
   systemPrompt: string;
   userPrompt: string;
@@ -139,6 +148,7 @@ async function executeTarget(params: {
   const {
     target,
     anthropicAuth,
+    openAiAuth,
     geminiApiKey,
     systemPrompt,
     userPrompt,
@@ -152,6 +162,20 @@ async function executeTarget(params: {
     return runAnthropicReview({
       authHeaders: resolved.headers,
       model: target.model,
+      systemPrompt,
+      userPrompt,
+      workspaceRoot,
+      maxToolTurns,
+    });
+  }
+
+  if (target.provider === "openai") {
+    const resolved = await resolveOpenAiAuth(openAiAuth);
+    console.log(`[ai-review] Authenticated to OpenAI via ${resolved.mode}`);
+    return runOpenAiReview({
+      authHeaders: resolved.headers,
+      model: target.model,
+      reasoningEffort: target.reasoningEffort ?? "medium",
       systemPrompt,
       userPrompt,
       workspaceRoot,
@@ -215,17 +239,23 @@ async function main() {
 
   const anthropicAuth = parseAnthropicAuthFromEnv();
   const hasAnthropic = hasAnthropicAuthConfigured(anthropicAuth);
+  const openAiAuth = parseOpenAiAuthFromEnv();
+  const hasOpenAi = hasOpenAiAuthConfigured(openAiAuth);
   const geminiApiKey = (process.env.GEMINI_API_KEY || "").trim();
-  const opusModel = (process.env.AI_REVIEW_OPUS_MODEL || "claude-opus-5-5").trim();
+  const opusModel = (process.env.AI_REVIEW_OPUS_MODEL || "claude-opus-5-6").trim();
+  const sonnetModel = (process.env.AI_REVIEW_SONNET_MODEL || "claude-sonnet-5-6").trim();
+  const astraModel = (process.env.AI_REVIEW_ASTRA_MODEL || "gpt-6.3-astra").trim();
   const neonModel = (process.env.AI_REVIEW_NEON_MODEL || "gemini-4-neon").trim();
+  const enableHighRiskCrossReview =
+    (process.env.AI_REVIEW_CROSS_HIGH_RISK ?? "true").trim().toLowerCase() !== "false";
   const largePrThreshold = Number.parseInt(process.env.AI_REVIEW_LARGE_PR_THRESHOLD || "120", 10) || 120;
   const maxToolTurns = Number.parseInt(process.env.AI_REVIEW_MAX_TOOL_TURNS || "4", 10) || 4;
   const language = (process.env.AI_REVIEW_LANGUAGE || "").trim() || undefined;
   const dryRun = (process.env.AI_REVIEW_DRY_RUN || "").toLowerCase() === "true";
 
-  if (!dryRun && !hasAnthropic && !geminiApiKey) {
+  if (!dryRun && !hasAnthropic && !hasOpenAi && !geminiApiKey) {
     console.log(
-      "[ai-review] Neither Anthropic (WIF or API key) nor GEMINI_API_KEY is configured; skipping."
+      "[ai-review] None of Anthropic (WIF/key), OpenAI (WIF/key), or GEMINI_API_KEY is configured; skipping."
     );
     return;
   }
@@ -263,13 +293,21 @@ async function main() {
 
   const route = decideModelRoute(trigger, diff, config, {
     opusModel,
+    sonnetModel,
+    astraModel,
     neonModel,
     hasAnthropicKey: dryRun ? true : hasAnthropic,
+    hasOpenAiKey: dryRun ? true : hasOpenAi,
     hasGeminiKey: dryRun ? true : Boolean(geminiApiKey),
+    enableHighRiskCrossReview,
   });
 
+  const routeSummary = route.secondary
+    ? `${route.primary.provider}:${route.primary.model} x ${route.secondary.provider}:${route.secondary.model}`
+    : `${route.primary.provider}:${route.primary.model}`;
+
   console.log(
-    `[ai-review] PR #${trigger.prNumber} mode=${diff.mode} files=${diff.changedFiles.length} (+${diff.addedLines}/-${diff.deletedLines}) route=${route.primary.provider}:${route.primary.model} (${route.reason})`
+    `[ai-review] PR #${trigger.prNumber} mode=${diff.mode} files=${diff.changedFiles.length} (+${diff.addedLines}/-${diff.deletedLines}) route=${routeSummary} (${route.reason})`
   );
 
   if (dryRun) {
@@ -301,42 +339,86 @@ async function main() {
     unresolvedThreads: prevState.unresolvedThreads,
   });
 
-  let runResult: ProviderRunResult;
-  try {
-    runResult = await executeTarget({
-      target: route.primary,
-      anthropicAuth,
-      geminiApiKey,
-      systemPrompt,
-      userPrompt,
-      workspaceRoot,
-      maxToolTurns,
-    });
-  } catch (err) {
-    if (route.fallback && isFallbackEligibleError(err)) {
-      const reason = (err as Error).message.slice(0, 120);
+  const execCommon = {
+    anthropicAuth,
+    openAiAuth,
+    geminiApiKey,
+    systemPrompt,
+    userPrompt,
+    workspaceRoot,
+    maxToolTurns,
+  };
+
+  let runResult: ProviderRunResult | undefined;
+
+  if (route.secondary) {
+    // Parallel Cross-Model Review (e.g. Claude Opus 5.6 × GPT-6.3 Astra)
+    const [pSettled, sSettled] = await Promise.allSettled([
+      executeTarget({ ...execCommon, target: route.primary }),
+      executeTarget({ ...execCommon, target: route.secondary }),
+    ]);
+
+    if (pSettled.status === "fulfilled" && sSettled.status === "fulfilled") {
+      runResult = mergeCrossReviewResults(pSettled.value, sSettled.value);
+    } else if (pSettled.status === "fulfilled" && sSettled.status === "rejected") {
       console.warn(
-        `[ai-review] Primary ${route.primary.model} hit limit/error (${reason}); falling back to ${route.fallback.model} (${route.fallback.thinkingLevel}).`
+        `[ai-review] Secondary ${route.secondary.model} failed (${(sSettled.reason as Error)?.message?.slice(0, 120)}); publishing primary ${route.primary.model} result.`
       );
-      const fallbackResult = await executeTarget({
-        target: route.fallback,
-        anthropicAuth,
-        geminiApiKey,
-        systemPrompt,
-        userPrompt,
-        workspaceRoot,
-        maxToolTurns,
-      });
+      runResult = pSettled.value;
+    } else if (sSettled.status === "fulfilled" && pSettled.status === "rejected") {
+      console.warn(
+        `[ai-review] Primary ${route.primary.model} failed (${(pSettled.reason as Error)?.message?.slice(0, 120)}); publishing secondary ${route.secondary.model} result.`
+      );
       runResult = {
-        ...fallbackResult,
+        ...sSettled.value,
         fallbackFrom: {
           provider: route.primary.provider,
           model: route.primary.model,
-          reason: "Anthropic credit/rate cap",
+          reason: `${route.primary.provider} unavailable`,
         },
       };
-    } else {
-      throw err;
+    } else if (pSettled.status === "rejected") {
+      const err = pSettled.reason;
+      if (!isFallbackEligibleError(err) && !isFallbackEligibleError((sSettled as PromiseRejectedResult).reason)) {
+        throw err;
+      }
+    }
+  }
+
+  if (!runResult) {
+    const chain = route.secondary ? route.fallbacks : [route.primary, ...route.fallbacks];
+    let firstFailure: { target: RouteTarget; err: unknown } | null = null;
+
+    for (const candidate of chain) {
+      try {
+        const res = await executeTarget({ ...execCommon, target: candidate });
+        runResult = firstFailure
+          ? {
+              ...res,
+              fallbackFrom: {
+                provider: firstFailure.target.provider,
+                model: firstFailure.target.model,
+                reason: `${firstFailure.target.provider} credit/rate cap`,
+              },
+            }
+          : res;
+        break;
+      } catch (err) {
+        if (!firstFailure) {
+          firstFailure = { target: candidate, err };
+        }
+        if (isFallbackEligibleError(err)) {
+          console.warn(
+            `[ai-review] ${candidate.model} hit limit/error (${(err as Error).message.slice(0, 120)}); trying next fallback provider...`
+          );
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    if (!runResult) {
+      throw (firstFailure?.err as Error) ?? new Error("All configured AI review providers failed.");
     }
   }
 

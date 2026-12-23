@@ -20,7 +20,7 @@ permissions: {}
 
 jobs:
   review:
-    name: AI Code Review (Opus / Neon)
+    name: AI Code Review (Opus 5.6 / Astra / Neon)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -54,6 +54,11 @@ jobs:
           anthropic_service_account_id: \${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
           anthropic_workspace_id: \${{ vars.ANTHROPIC_WORKSPACE_ID }}
           anthropic_api_key: \${{ secrets.ANTHROPIC_API_KEY }}
+          openai_identity_provider_id: \${{ vars.OPENAI_IDENTITY_PROVIDER_ID }}
+          openai_service_account_id: \${{ vars.OPENAI_SERVICE_ACCOUNT_ID }}
+          openai_organization_id: \${{ vars.OPENAI_ORGANIZATION_ID }}
+          openai_project_id: \${{ vars.OPENAI_PROJECT_ID }}
+          openai_api_key: \${{ secrets.OPENAI_API_KEY }}
           gemini_api_key: \${{ secrets.GEMINI_API_KEY }}
           enabled: \${{ vars.AI_REVIEW_ENABLED }}
           allowed_authors: \${{ vars.AI_REVIEW_ALLOWED_AUTHORS }}
@@ -93,18 +98,21 @@ reviews:
 export function inspectInstalledWorkflowContent(
   yaml: string,
   actionRepo: string,
-  latestSha: string,
+  _latestSha: string,
   options?: { requiresShaPinning?: boolean }
 ): {
   pinnedRef: string | null;
   isUpToDate: boolean;
   supportsAuthorFilter: boolean;
+  supportsOpenAiWif: boolean;
 } {
   const escapedRepo = actionRepo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const refMatch = yaml.match(new RegExp(`uses:\\s*${escapedRepo}@([^\\s#]+)`));
   const pinnedRef = refMatch?.[1] ?? null;
   const supportsAuthorFilter =
     yaml.includes("AI_REVIEW_ALLOWED_AUTHORS") && yaml.includes("AI_REVIEW_ENABLED");
+  const supportsOpenAiWif =
+    yaml.includes("OPENAI_IDENTITY_PROVIDER_ID") && yaml.includes("OPENAI_SERVICE_ACCOUNT_ID");
   const isCodeQlSafe = !yaml.includes("steps.pr.outputs.head_sha");
 
   const requiresShaPinning = Boolean(options?.requiresShaPinning);
@@ -112,7 +120,8 @@ export function inspectInstalledWorkflowContent(
     ? Boolean(pinnedRef && /^[0-9a-f]{40}$/i.test(pinnedRef))
     : pinnedRef === "v1";
 
-  const isUpToDate = refMatchesDesired && supportsAuthorFilter && isCodeQlSafe;
+  const isUpToDate =
+    refMatchesDesired && supportsAuthorFilter && supportsOpenAiWif && isCodeQlSafe;
 
-  return { pinnedRef, isUpToDate, supportsAuthorFilter };
+  return { pinnedRef, isUpToDate, supportsAuthorFilter, supportsOpenAiWif };
 }

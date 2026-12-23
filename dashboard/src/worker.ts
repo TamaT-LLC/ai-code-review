@@ -38,6 +38,10 @@ export interface Env {
   DEFAULT_ANTHROPIC_FEDERATION_RULE_ID?: string;
   DEFAULT_ANTHROPIC_SERVICE_ACCOUNT_ID?: string;
   DEFAULT_ANTHROPIC_WORKSPACE_ID?: string;
+  DEFAULT_OPENAI_IDENTITY_PROVIDER_ID?: string;
+  DEFAULT_OPENAI_SERVICE_ACCOUNT_ID?: string;
+  DEFAULT_OPENAI_ORG_ID?: string;
+  DEFAULT_OPENAI_PROJECT_ID?: string;
   // Honored ONLY when hostname is localhost / 127.0.0.1 for local dev testing
   LOCAL_DEV_GH_TOKEN?: string;
 }
@@ -434,6 +438,9 @@ export default {
               hasAnthropicWifDefaults: Boolean(
                 env.DEFAULT_ANTHROPIC_ORG_ID && env.DEFAULT_ANTHROPIC_FEDERATION_RULE_ID
               ),
+              hasOpenAiWifDefaults: Boolean(
+                env.DEFAULT_OPENAI_IDENTITY_PROVIDER_ID && env.DEFAULT_OPENAI_SERVICE_ACCOUNT_ID
+              ),
               hasDefaultGeminiKey: Boolean(storedGeminiKey),
               geminiKeyMask: maskSecretSuffix(storedGeminiKey),
             },
@@ -526,6 +533,10 @@ export default {
               anthropicFederationRuleId: env.DEFAULT_ANTHROPIC_FEDERATION_RULE_ID,
               anthropicServiceAccountId: env.DEFAULT_ANTHROPIC_SERVICE_ACCOUNT_ID,
               anthropicWorkspaceId: env.DEFAULT_ANTHROPIC_WORKSPACE_ID,
+              openAiIdentityProviderId: env.DEFAULT_OPENAI_IDENTITY_PROVIDER_ID,
+              openAiServiceAccountId: env.DEFAULT_OPENAI_SERVICE_ACCOUNT_ID,
+              openAiOrgId: env.DEFAULT_OPENAI_ORG_ID,
+              openAiProjectId: env.DEFAULT_OPENAI_PROJECT_ID,
               geminiApiKey: storedGeminiKey,
             },
             customGeminiApiKey: body.customGeminiApiKey,

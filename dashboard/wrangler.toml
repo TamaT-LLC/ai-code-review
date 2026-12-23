@@ -16,6 +16,10 @@ id = "a6a2b8ad01fe462e84399ed995fb59f3"
 [vars]
 ALLOWED_GITHUB_ORG = "TamaT-LLC"
 ACTION_REPO = "TamaT-LLC/ai-code-review"
+DEFAULT_OPENAI_IDENTITY_PROVIDER_ID = "idp_eb356b1ef76db050cc323e3c"
+DEFAULT_OPENAI_SERVICE_ACCOUNT_ID = "user-b86d2644bc3163c71cd27f74"
+DEFAULT_OPENAI_ORG_ID = "org-EnJtVT5UxDuQNJLqL8KX5bfx"
+DEFAULT_OPENAI_PROJECT_ID = "proj_6WXqcyBfAMQDLjOXhol5Rlwz"
 
 # Required secrets (configure via `npx wrangler secret put <NAME>`, NEVER commit secrets here):
 # - GITHUB_CLIENT_ID

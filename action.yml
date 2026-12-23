@@ -1,5 +1,5 @@
 name: "TamaT AI Code Review"
-description: "Cost-aware incremental GitHub PR code reviewer routing between Claude Opus 5.5 and Gemini 4 Neon with automatic fallback."
+description: "Cost-aware GitHub PR code reviewer routing across Claude Opus/Sonnet 5.6, OpenAI GPT-6.3 Astra, and Gemini 4 Neon with high-risk parallel cross-review."
 branding:
   icon: "check-circle"
   color: "purple"
@@ -33,18 +33,54 @@ inputs:
     description: "OIDC audience claim requested from GitHub Actions for Anthropic WIF"
     required: false
     default: "https://api.anthropic.com"
+  openai_api_key:
+    description: "Optional static OpenAI API key (takes precedence over OpenAI WIF when set)"
+    required: false
+    default: ""
+  openai_identity_provider_id:
+    description: "OpenAI Workload Identity Provider ID (idp_...) for keyless OIDC WIF"
+    required: false
+    default: ""
+  openai_service_account_id:
+    description: "OpenAI Service Account ID (user-...) for keyless OIDC WIF"
+    required: false
+    default: ""
+  openai_organization_id:
+    description: "Optional OpenAI Organization ID (org-...)"
+    required: false
+    default: ""
+  openai_project_id:
+    description: "Optional OpenAI Project ID (proj_...)"
+    required: false
+    default: ""
+  openai_oidc_audience:
+    description: "OIDC audience claim requested from GitHub Actions for OpenAI WIF"
+    required: false
+    default: "https://api.openai.com/v1"
   gemini_api_key:
     description: "Google Gemini API key (Gemini 4 Neon for incremental/standard PRs and automatic fallback)"
     required: false
     default: ""
   opus_model:
-    description: "Anthropic model ID for deep reviews"
+    description: "Anthropic flagship model ID for deep/cross reviews"
     required: false
-    default: "claude-opus-5-5"
+    default: "claude-opus-5-6"
+  sonnet_model:
+    description: "Anthropic balanced model ID for medium/fallback reviews"
+    required: false
+    default: "claude-sonnet-5-6"
+  astra_model:
+    description: "OpenAI flagship reasoning/coding model ID for cross/medium reviews and fallback"
+    required: false
+    default: "gpt-6.3-astra"
   neon_model:
     description: "Gemini model ID for fast/incremental reviews and fallback"
     required: false
     default: "gemini-4-neon"
+  cross_review_high_risk:
+    description: "Run parallel cross-model review (Opus 5.6 × GPT-6.3 Astra) on high-risk diffs ('true' or 'false')"
+    required: false
+    default: "true"
   large_pr_threshold:
     description: "Changed lines threshold to route an initial PR to Opus"
     required: false
@@ -88,9 +124,18 @@ runs:
         ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ inputs.anthropic_service_account_id }}
         ANTHROPIC_WORKSPACE_ID: ${{ inputs.anthropic_workspace_id }}
         ANTHROPIC_OIDC_AUDIENCE: ${{ inputs.anthropic_oidc_audience }}
+        OPENAI_API_KEY: ${{ inputs.openai_api_key }}
+        OPENAI_IDENTITY_PROVIDER_ID: ${{ inputs.openai_identity_provider_id }}
+        OPENAI_SERVICE_ACCOUNT_ID: ${{ inputs.openai_service_account_id }}
+        OPENAI_ORGANIZATION_ID: ${{ inputs.openai_organization_id }}
+        OPENAI_PROJECT_ID: ${{ inputs.openai_project_id }}
+        OPENAI_OIDC_AUDIENCE: ${{ inputs.openai_oidc_audience }}
         GEMINI_API_KEY: ${{ inputs.gemini_api_key }}
         AI_REVIEW_OPUS_MODEL: ${{ inputs.opus_model }}
+        AI_REVIEW_SONNET_MODEL: ${{ inputs.sonnet_model }}
+        AI_REVIEW_ASTRA_MODEL: ${{ inputs.astra_model }}
         AI_REVIEW_NEON_MODEL: ${{ inputs.neon_model }}
+        AI_REVIEW_CROSS_HIGH_RISK: ${{ inputs.cross_review_high_risk }}
         AI_REVIEW_LARGE_PR_THRESHOLD: ${{ inputs.large_pr_threshold }}
         AI_REVIEW_MAX_TOOL_TURNS: ${{ inputs.max_tool_turns }}
         AI_REVIEW_LANGUAGE: ${{ inputs.review_language }}

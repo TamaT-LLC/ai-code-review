@@ -32,6 +32,7 @@ export interface RepoReviewStatus {
   enabled: boolean;
   allowedAuthors: string;
   hasWifVars: boolean;
+  hasOpenAiWifVars: boolean;
   hasGeminiSecret: boolean;
   openInstallPr: {
     number: number;
@@ -46,6 +47,10 @@ export interface ProvisionDefaults {
   anthropicFederationRuleId?: string;
   anthropicServiceAccountId?: string;
   anthropicWorkspaceId?: string;
+  openAiIdentityProviderId?: string;
+  openAiServiceAccountId?: string;
+  openAiOrgId?: string;
+  openAiProjectId?: string;
   geminiApiKey?: string;
 }
 
@@ -423,6 +428,9 @@ export async function inspectSingleRepo(params: {
     const hasWifVars =
       Boolean(varMap.get("ANTHROPIC_ORGANIZATION_ID")) &&
       Boolean(varMap.get("ANTHROPIC_FEDERATION_RULE_ID"));
+    const hasOpenAiWifVars =
+      Boolean(varMap.get("OPENAI_IDENTITY_PROVIDER_ID")) &&
+      Boolean(varMap.get("OPENAI_SERVICE_ACCOUNT_ID"));
     const hasGeminiSecret = secretSet.has("GEMINI_API_KEY");
 
     const openPr = prsRes.data[0];
@@ -436,6 +444,7 @@ export async function inspectSingleRepo(params: {
       enabled,
       allowedAuthors,
       hasWifVars,
+      hasOpenAiWifVars,
       hasGeminiSecret,
       openInstallPr: openPr
         ? { number: openPr.number, url: openPr.html_url, headSha: openPr.head.sha }
@@ -452,6 +461,7 @@ export async function inspectSingleRepo(params: {
       enabled: true,
       allowedAuthors: "*",
       hasWifVars: false,
+      hasOpenAiWifVars: false,
       hasGeminiSecret: false,
       openInstallPr: null,
       error: (err as Error).message,
@@ -634,6 +644,38 @@ export async function provisionRepoInstallPr(params: {
         "ANTHROPIC_WORKSPACE_ID",
         defaults.anthropicWorkspaceId
       )
+    );
+  }
+  if (defaults.openAiIdentityProviderId) {
+    varJobs.push(
+      upsertRepoVariable(
+        token,
+        owner,
+        repo,
+        "OPENAI_IDENTITY_PROVIDER_ID",
+        defaults.openAiIdentityProviderId
+      )
+    );
+  }
+  if (defaults.openAiServiceAccountId) {
+    varJobs.push(
+      upsertRepoVariable(
+        token,
+        owner,
+        repo,
+        "OPENAI_SERVICE_ACCOUNT_ID",
+        defaults.openAiServiceAccountId
+      )
+    );
+  }
+  if (defaults.openAiOrgId) {
+    varJobs.push(
+      upsertRepoVariable(token, owner, repo, "OPENAI_ORGANIZATION_ID", defaults.openAiOrgId)
+    );
+  }
+  if (defaults.openAiProjectId) {
+    varJobs.push(
+      upsertRepoVariable(token, owner, repo, "OPENAI_PROJECT_ID", defaults.openAiProjectId)
     );
   }
 

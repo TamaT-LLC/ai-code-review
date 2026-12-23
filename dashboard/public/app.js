@@ -432,7 +432,10 @@ function renderRepos() {
           : "ref未検出";
       const wif = document.createElement("span");
       wif.className = `mini-tag${st.hasWifVars ? " ok" : ""}`;
-      wif.textContent = st.hasWifVars ? "Opus WIF ✓" : "WIF 未設定";
+      wif.textContent = st.hasWifVars ? "Opus 5.6 WIF ✓" : "Anthropic WIF 未設定";
+      const oai = document.createElement("span");
+      oai.className = `mini-tag${st.hasOpenAiWifVars ? " ok" : ""}`;
+      oai.textContent = st.hasOpenAiWifVars ? "Astra WIF ✓" : "OpenAI WIF 未設定";
       const gem = document.createElement("span");
       gem.className = `mini-tag${st.hasGeminiSecret ? " ok" : ""}`;
       gem.textContent = st.hasGeminiSecret ? "Neon ✓" : "Gemini 未設定";
@@ -444,9 +447,9 @@ function renderRepos() {
         gemBtn.textContent = gem.textContent;
         gemBtn.title = "クリックして Gemini API キーを設定・一括配布";
         gemBtn.addEventListener("click", openGeminiModal);
-        tdAuth.append(refTag, wif, gemBtn);
+        tdAuth.append(refTag, wif, oai, gemBtn);
       }
-      if (st.hasGeminiSecret) tdAuth.append(refTag, wif, gem);
+      if (st.hasGeminiSecret) tdAuth.append(refTag, wif, oai, gem);
     } else {
       tdAuth.innerHTML = `<span class="kpi-sub">-</span>`;
     }

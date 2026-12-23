@@ -123,6 +123,141 @@ ${clipped}`);
   };
 }
 
+// src/cross-merger.ts
+var SEVERITY_RANK = {
+  critical: 3,
+  major: 2,
+  minor: 1
+};
+function shortModelLabel(model) {
+  if (/opus/i.test(model)) return "Opus 5.6";
+  if (/sonnet/i.test(model)) return "Sonnet 5.6";
+  if (/astra/i.test(model)) return "GPT-6.3 Astra";
+  if (/neon/i.test(model)) return "Gemini 4 Neon";
+  return model;
+}
+function findingsOverlap(a, b) {
+  if (a.path !== b.path) return false;
+  const aStart = a.line;
+  const aEnd = a.end_line ?? a.line;
+  const bStart = b.line;
+  const bEnd = b.end_line ?? b.line;
+  return Math.max(aStart, bStart) <= Math.min(aEnd, bEnd) + 3;
+}
+function mergeCrossReviewResults(primaryRun, secondaryRun) {
+  const primaryLabel = shortModelLabel(primaryRun.model);
+  const secondaryLabel = shortModelLabel(secondaryRun.model);
+  const mergedFindings = [];
+  const consumedSecondary = /* @__PURE__ */ new Set();
+  for (const pf of primaryRun.review.findings) {
+    let matchedIdx = -1;
+    for (let i = 0; i < secondaryRun.review.findings.length; i += 1) {
+      if (consumedSecondary.has(i)) continue;
+      if (findingsOverlap(pf, secondaryRun.review.findings[i])) {
+        matchedIdx = i;
+        break;
+      }
+    }
+    if (matchedIdx >= 0) {
+      consumedSecondary.add(matchedIdx);
+      const sf = secondaryRun.review.findings[matchedIdx];
+      const topSeverity = SEVERITY_RANK[sf.severity] > SEVERITY_RANK[pf.severity] ? sf.severity : pf.severity;
+      const supplemental = sf.body.trim() && sf.body.trim() !== pf.body.trim() ? `
+
+<details><summary>\u{1F4A1} ${secondaryLabel} \u304B\u3089\u306E\u88DC\u8DB3\u8996\u70B9</summary>
+
+${sf.body}
+
+</details>` : "";
+      mergedFindings.push({
+        path: pf.path,
+        line: pf.line,
+        end_line: pf.end_line ?? sf.end_line,
+        severity: topSeverity,
+        title: `\u{1F91D} [\u4E21\u30E2\u30C7\u30EB\u4E00\u81F4: ${primaryLabel} + ${secondaryLabel}] ${pf.title}`,
+        body: `${pf.body}${supplemental}`,
+        suggestion: pf.suggestion ?? sf.suggestion
+      });
+    } else {
+      mergedFindings.push({
+        ...pf,
+        title: `[${primaryLabel}] ${pf.title}`
+      });
+    }
+  }
+  for (let i = 0; i < secondaryRun.review.findings.length; i += 1) {
+    if (consumedSecondary.has(i)) continue;
+    const sf = secondaryRun.review.findings[i];
+    mergedFindings.push({
+      ...sf,
+      title: `[${secondaryLabel}] ${sf.title}`
+    });
+  }
+  mergedFindings.sort((a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity]);
+  let minorKept = 0;
+  const cappedFindings = mergedFindings.filter((f) => {
+    if (f.severity !== "minor") return true;
+    if (minorKept >= 3) return false;
+    minorKept += 1;
+    return true;
+  });
+  const walkthroughMap = /* @__PURE__ */ new Map();
+  for (const w of primaryRun.review.walkthrough) {
+    walkthroughMap.set(w.path, w.summary);
+  }
+  for (const w of secondaryRun.review.walkthrough) {
+    if (!walkthroughMap.has(w.path)) {
+      walkthroughMap.set(w.path, w.summary);
+    }
+  }
+  const hasCritical = cappedFindings.some((f) => f.severity === "critical");
+  const hasMajor = cappedFindings.some((f) => f.severity === "major");
+  const verdict = hasCritical ? "request_changes" : hasMajor ? "comment" : "approve";
+  const combinedSummary = [
+    `**\u{1F500} \u30AF\u30ED\u30B9\u30E2\u30C7\u30EB\u4E26\u5217\u30EC\u30D3\u30E5\u30FC\uFF08\`${primaryRun.model}\` \xD7 \`${secondaryRun.model}\`\uFF09**`,
+    "",
+    `- **${primaryLabel}**: ${primaryRun.review.summary}`,
+    `- **${secondaryLabel}**: ${secondaryRun.review.summary}`
+  ].join("\n");
+  const resolvedNotes = [
+    ...primaryRun.review.resolved_thread_notes ?? [],
+    ...secondaryRun.review.resolved_thread_notes ?? []
+  ];
+  const uniqueNotes = [...new Set(resolvedNotes)];
+  const actionable = cappedFindings.filter(
+    (f) => f.severity === "critical" || f.severity === "major"
+  );
+  const agentFixPrompt = actionable.length > 0 ? [
+    `\u4EE5\u4E0B\u306E\u30AF\u30ED\u30B9\u30E2\u30C7\u30EB\u30EC\u30D3\u30E5\u30FC\uFF08${primaryLabel} \xD7 ${secondaryLabel}\uFF09\u306E critical / major \u6307\u6458\u3092\u78BA\u8A8D\u3057\u3001\u59A5\u5F53\u306A\u3082\u306E\u3092\u4FEE\u6B63\u3057\u305F\u4E0A\u3067 lint / typecheck / test \u3092\u5B9F\u884C\u3057\u3066\u304F\u3060\u3055\u3044:`,
+    ...actionable.map(
+      (f, idx) => `${idx + 1}. [${f.severity}] ${f.path}:${f.line} - ${f.title}`
+    )
+  ].join("\n") : void 0;
+  return {
+    provider: primaryRun.provider,
+    model: primaryRun.model,
+    secondaryModels: [secondaryRun.model],
+    review: {
+      summary: combinedSummary,
+      verdict,
+      walkthrough: [...walkthroughMap.entries()].slice(0, 15).map(([path3, summary]) => ({
+        path: path3,
+        summary
+      })),
+      findings: cappedFindings,
+      resolved_thread_notes: uniqueNotes.length > 0 ? uniqueNotes : void 0,
+      agent_fix_prompt: agentFixPrompt
+    },
+    usage: {
+      inputTokens: primaryRun.usage.inputTokens + secondaryRun.usage.inputTokens,
+      cachedInputTokens: primaryRun.usage.cachedInputTokens + secondaryRun.usage.cachedInputTokens,
+      outputTokens: primaryRun.usage.outputTokens + secondaryRun.usage.outputTokens,
+      estimatedCostUsd: primaryRun.usage.estimatedCostUsd + secondaryRun.usage.estimatedCostUsd
+    },
+    toolTurnsUsed: primaryRun.toolTurnsUsed + secondaryRun.toolTurnsUsed
+  };
+}
+
 // src/diff-extractor.ts
 import { execFileSync } from "node:child_process";
 var REVIEWED_SHA_MARKER_PREFIX = "<!-- ai-review-sha:";
@@ -605,12 +740,12 @@ function buildPullRequestReviewPayload(params) {
       "</details>"
     );
   }
-  const modelBadge = run.thinkingLevel ? `\`${run.model}\` (thinking: \`${run.thinkingLevel}\`)` : `\`${run.model}\``;
+  const modelBadge = run.secondaryModels?.length ? `\`${run.model}\` \xD7 ${run.secondaryModels.map((m) => `\`${m}\``).join(" \xD7 ")}` : run.thinkingLevel ? `\`${run.model}\` (thinking: \`${run.thinkingLevel}\`)` : run.reasoningEffort ? `\`${run.model}\` (reasoning: \`${run.reasoningEffort}\`)` : `\`${run.model}\``;
   const fallbackNote = run.fallbackFrom ? ` | \u26A0\uFE0F Fallback from \`${run.fallbackFrom.model}\` (${run.fallbackFrom.reason})` : "";
   lines.push(
     "",
     "---",
-    `<sub>Model: ${modelBadge} | Route: ${routeReason}${fallbackNote} | Tool turns: ${run.toolTurnsUsed} | Tokens: in ${usage.inputTokens.toLocaleString()} (cached ${usage.cachedInputTokens.toLocaleString()}) / out ${usage.outputTokens.toLocaleString()} | Est. credit: ~$${usage.estimatedCostUsd.toFixed(4)} | Comment \`@ai-review opus\` or \`@ai-review full\` to re-run</sub>`,
+    `<sub>Model: ${modelBadge} | Route: ${routeReason}${fallbackNote} | Tool turns: ${run.toolTurnsUsed} | Tokens: in ${usage.inputTokens.toLocaleString()} (cached ${usage.cachedInputTokens.toLocaleString()}) / out ${usage.outputTokens.toLocaleString()} | Est. credit: ~$${usage.estimatedCostUsd.toFixed(4)} | Comment \`@ai-review cross\`, \`@ai-review opus\`, \`@ai-review astra\`, or \`@ai-review full\` to re-run</sub>`,
     formatReviewedShaMarker(trigger.headSha)
   );
   return {
@@ -844,9 +979,9 @@ function estimateCostUsd(provider, model, inputTokens, cachedInputTokens, output
   let outRate = 15;
   if (provider === "anthropic") {
     if (/opus/i.test(model)) {
-      inRate = 4.5;
-      cacheRate = 0.45;
-      outRate = 22.5;
+      inRate = 4;
+      cacheRate = 0.4;
+      outRate = 20;
     } else if (/haiku/i.test(model)) {
       inRate = 0.8;
       cacheRate = 0.08;
@@ -855,6 +990,16 @@ function estimateCostUsd(provider, model, inputTokens, cachedInputTokens, output
       inRate = 2;
       cacheRate = 0.2;
       outRate = 10;
+    }
+  } else if (provider === "openai") {
+    if (/mini|nano/i.test(model)) {
+      inRate = 0.6;
+      cacheRate = 0.15;
+      outRate = 2.4;
+    } else {
+      inRate = 3.5;
+      cacheRate = 0.35;
+      outRate = 14;
     }
   } else if (provider === "gemini") {
     if (/hydrogen|flash/i.test(model)) {
@@ -1483,6 +1628,254 @@ async function runGeminiReview(params) {
   throw new Error("Gemini review did not produce a final submit_review payload.");
 }
 
+// src/providers/openai.ts
+function isFunctionCallItem(item) {
+  return Boolean(item && typeof item === "object") && item.type === "function_call" && typeof item.name === "string" && typeof item.call_id === "string";
+}
+function extractResponseText(data) {
+  if (typeof data.output_text === "string" && data.output_text.trim()) {
+    return data.output_text;
+  }
+  const chunks = [];
+  for (const item of data.output ?? []) {
+    if (item && item.type === "message") {
+      for (const part of item.content ?? []) {
+        if (typeof part.text === "string" && part.text) {
+          chunks.push(part.text);
+        }
+      }
+    }
+  }
+  return chunks.join("\n");
+}
+async function runOpenAiReview(params) {
+  const {
+    authHeaders,
+    model,
+    reasoningEffort = "medium",
+    systemPrompt,
+    userPrompt,
+    workspaceRoot,
+    maxToolTurns,
+    fetchImpl = fetch
+  } = params;
+  const submitTool = {
+    type: "function",
+    name: "submit_review",
+    description: "Submit the final structured code review once all necessary code verification is complete.",
+    parameters: SUBMIT_REVIEW_SCHEMA
+  };
+  const allTools = [
+    ...REPO_TOOL_DEFINITIONS.map((t) => ({
+      type: "function",
+      name: t.name,
+      description: t.description,
+      parameters: t.parameters
+    })),
+    submitTool
+  ];
+  let previousResponseId;
+  let currentInput = [
+    {
+      role: "user",
+      content: userPrompt
+    }
+  ];
+  let totalInput = 0;
+  let totalCached = 0;
+  let totalOutput = 0;
+  let toolTurnsUsed = 0;
+  for (let turn = 0; turn <= maxToolTurns; turn += 1) {
+    const isFinalTurn = turn === maxToolTurns;
+    const requestBody = {
+      model,
+      instructions: systemPrompt,
+      input: currentInput,
+      reasoning: { effort: reasoningEffort },
+      tools: isFinalTurn ? [submitTool] : allTools,
+      tool_choice: "auto",
+      max_output_tokens: 8192
+    };
+    if (previousResponseId) {
+      requestBody.previous_response_id = previousResponseId;
+    }
+    const res = await fetchImpl("https://api.openai.com/v1/responses", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...authHeaders
+      },
+      body: JSON.stringify(requestBody)
+    });
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new ApiError(res.status, `OpenAI API HTTP ${res.status}: ${errText.slice(0, 600)}`);
+    }
+    const data = await res.json();
+    previousResponseId = data.id;
+    const inTok = data.usage?.input_tokens ?? 0;
+    const cachedTok = data.usage?.input_tokens_details?.cached_tokens ?? 0;
+    const outTok = data.usage?.output_tokens ?? 0;
+    totalInput += inTok;
+    totalCached += cachedTok;
+    totalOutput += outTok;
+    const fnCalls = (data.output ?? []).filter(isFunctionCallItem);
+    const submitCall = fnCalls.find((c) => c.name === "submit_review");
+    if (submitCall) {
+      let parsedArgs = {};
+      try {
+        parsedArgs = JSON.parse(submitCall.arguments || "{}");
+      } catch {
+        parsedArgs = extractJsonFromText(submitCall.arguments || "{}");
+      }
+      const review = normalizeReviewResult(parsedArgs);
+      const usage = estimateCostUsd("openai", model, totalInput, totalCached, totalOutput);
+      return {
+        provider: "openai",
+        model,
+        reasoningEffort,
+        review,
+        usage,
+        toolTurnsUsed
+      };
+    }
+    if (fnCalls.length > 0 && !isFinalTurn) {
+      toolTurnsUsed += 1;
+      const toolOutputs = fnCalls.map((call) => {
+        let parsedArgs = {};
+        try {
+          parsedArgs = JSON.parse(call.arguments || "{}");
+        } catch {
+          parsedArgs = {};
+        }
+        return {
+          type: "function_call_output",
+          call_id: call.call_id,
+          output: executeReadOnlyTool(workspaceRoot, call.name, parsedArgs)
+        };
+      });
+      currentInput = toolOutputs;
+      continue;
+    }
+    const fullText = extractResponseText(data);
+    if (fullText.trim()) {
+      const review = normalizeReviewResult(extractJsonFromText(fullText));
+      const usage = estimateCostUsd("openai", model, totalInput, totalCached, totalOutput);
+      return {
+        provider: "openai",
+        model,
+        reasoningEffort,
+        review,
+        usage,
+        toolTurnsUsed
+      };
+    }
+  }
+  throw new Error("OpenAI review loop terminated without producing a review result.");
+}
+
+// src/providers/openai-auth.ts
+var DEFAULT_OPENAI_OIDC_AUDIENCE = "https://api.openai.com/v1";
+function parseOpenAiAuthFromEnv(env = process.env) {
+  const apiKey = (env.OPENAI_API_KEY || "").trim() || void 0;
+  const identityProviderId = (env.OPENAI_IDENTITY_PROVIDER_ID || "").trim();
+  const serviceAccountId = (env.OPENAI_SERVICE_ACCOUNT_ID || "").trim();
+  const organizationId = (env.OPENAI_ORGANIZATION_ID || "").trim() || void 0;
+  const projectId = (env.OPENAI_PROJECT_ID || "").trim() || void 0;
+  const audience = (env.OPENAI_OIDC_AUDIENCE || "").trim() || DEFAULT_OPENAI_OIDC_AUDIENCE;
+  const wif = identityProviderId && serviceAccountId ? {
+    identityProviderId,
+    serviceAccountId,
+    organizationId,
+    projectId,
+    audience
+  } : void 0;
+  return { apiKey, organizationId, projectId, wif };
+}
+function hasOpenAiAuthConfigured(cfg) {
+  return Boolean(cfg.apiKey || cfg.wif);
+}
+async function exchangeOpenAiWifToken(params) {
+  const { jwt, wif, fetchImpl = fetch } = params;
+  const payload = {
+    grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
+    subject_token_type: "urn:ietf:params:oauth:token-type:jwt",
+    subject_token: jwt,
+    identity_provider_id: wif.identityProviderId,
+    service_account_id: wif.serviceAccountId
+  };
+  const res = await fetchImpl("https://auth.openai.com/oauth/token", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json"
+    },
+    body: JSON.stringify(payload)
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new ApiError(
+      res.status,
+      `OpenAI WIF token exchange failed (HTTP ${res.status}): ${text.slice(0, 500)}`
+    );
+  }
+  const data = await res.json();
+  if (!data.access_token) {
+    throw new Error("OpenAI WIF token exchange returned an empty access_token.");
+  }
+  return data.access_token;
+}
+async function resolveOpenAiAuth(cfg, env = process.env, fetchImpl = fetch) {
+  const scopeHeaders = {};
+  if (cfg.organizationId) {
+    scopeHeaders["OpenAI-Organization"] = cfg.organizationId;
+  }
+  if (cfg.projectId) {
+    scopeHeaders["OpenAI-Project"] = cfg.projectId;
+  }
+  if (cfg.apiKey) {
+    return {
+      mode: "api-key",
+      headers: {
+        authorization: `Bearer ${cfg.apiKey}`,
+        ...scopeHeaders
+      }
+    };
+  }
+  if (!cfg.wif) {
+    throw new Error(
+      "OpenAI authentication is not configured (set OPENAI_IDENTITY_PROVIDER_ID + OPENAI_SERVICE_ACCOUNT_ID for WIF, or OPENAI_API_KEY)."
+    );
+  }
+  const requestUrl = (env.ACTIONS_ID_TOKEN_REQUEST_URL || "").trim();
+  const requestToken = (env.ACTIONS_ID_TOKEN_REQUEST_TOKEN || "").trim();
+  if (!requestUrl || !requestToken) {
+    throw new Error(
+      "GitHub Actions OIDC environment variables (ACTIONS_ID_TOKEN_REQUEST_URL / ACTIONS_ID_TOKEN_REQUEST_TOKEN) are missing. Ensure the workflow grants `permissions: id-token: write`."
+    );
+  }
+  const jwt = await fetchGitHubOidcJwt({
+    requestUrl,
+    requestToken,
+    audience: cfg.wif.audience || DEFAULT_OPENAI_OIDC_AUDIENCE,
+    fetchImpl
+  });
+  const accessToken = await exchangeOpenAiWifToken({
+    jwt,
+    wif: cfg.wif,
+    fetchImpl
+  });
+  if (env.GITHUB_ACTIONS === "true") {
+    console.log(`::add-mask::${accessToken}`);
+  }
+  return {
+    mode: "wif",
+    headers: {
+      authorization: `Bearer ${accessToken}`,
+      ...scopeHeaders
+    }
+  };
+}
+
 // src/router.ts
 function isHighRiskDiff(changedFiles, patterns) {
   const hits = [];
@@ -1493,68 +1886,198 @@ function isHighRiskDiff(changedFiles, patterns) {
   }
   return hits;
 }
+function buildDecision(params) {
+  const { primary, secondary, candidates, reason } = params;
+  const fallbacks = candidates.filter((c) => {
+    if (!c) return false;
+    if (c.provider === primary.provider && c.model === primary.model) return false;
+    if (secondary && c.provider === secondary.provider && c.model === secondary.model) return false;
+    return true;
+  });
+  return {
+    primary,
+    secondary,
+    fallbacks,
+    fallback: fallbacks[0],
+    reason
+  };
+}
 function decideModelRoute(trigger, diff, config, opts) {
-  const { opusModel, neonModel, hasAnthropicKey, hasGeminiKey } = opts;
-  if (!hasAnthropicKey && !hasGeminiKey) {
-    throw new Error("Neither ANTHROPIC_API_KEY nor GEMINI_API_KEY is configured.");
+  const opusModel = opts.opusModel;
+  const sonnetModel = opts.sonnetModel || "claude-sonnet-5-6";
+  const astraModel = opts.astraModel || "gpt-6.3-astra";
+  const neonModel = opts.neonModel;
+  const hasAnthropicKey = opts.hasAnthropicKey;
+  const hasOpenAiKey = Boolean(opts.hasOpenAiKey);
+  const hasGeminiKey = opts.hasGeminiKey;
+  const enableHighRiskCrossReview = opts.enableHighRiskCrossReview ?? true;
+  if (!hasAnthropicKey && !hasOpenAiKey && !hasGeminiKey) {
+    throw new Error("No AI provider (Anthropic, OpenAI, or Gemini) is configured.");
   }
-  if (trigger.forcedModel === "opus" && hasAnthropicKey) {
-    return {
-      primary: { provider: "anthropic", model: opusModel },
-      fallback: hasGeminiKey ? { provider: "gemini", model: neonModel, thinkingLevel: "HIGH" } : void 0,
+  const opusTarget = hasAnthropicKey ? { provider: "anthropic", model: opusModel } : void 0;
+  const sonnetTarget = hasAnthropicKey ? { provider: "anthropic", model: sonnetModel } : void 0;
+  const astraHigh = hasOpenAiKey ? { provider: "openai", model: astraModel, reasoningEffort: "high" } : void 0;
+  const astraMed = hasOpenAiKey ? { provider: "openai", model: astraModel, reasoningEffort: "medium" } : void 0;
+  const neonHigh = hasGeminiKey ? { provider: "gemini", model: neonModel, thinkingLevel: "HIGH" } : void 0;
+  const neonMed = hasGeminiKey ? { provider: "gemini", model: neonModel, thinkingLevel: "MEDIUM" } : void 0;
+  const neonLow = hasGeminiKey ? { provider: "gemini", model: neonModel, thinkingLevel: "LOW" } : void 0;
+  if (trigger.forcedModel === "cross") {
+    if (opusTarget && astraHigh) {
+      return buildDecision({
+        primary: opusTarget,
+        secondary: astraHigh,
+        candidates: [neonHigh],
+        reason: "Explicit @ai-review cross (Opus 5.6 \xD7 GPT-6.3 Astra)"
+      });
+    }
+    if (opusTarget && neonHigh) {
+      return buildDecision({
+        primary: opusTarget,
+        secondary: neonHigh,
+        candidates: [],
+        reason: "Explicit @ai-review cross (Opus 5.6 \xD7 Gemini 4 Neon)"
+      });
+    }
+  }
+  if (trigger.forcedModel === "opus" && opusTarget) {
+    return buildDecision({
+      primary: opusTarget,
+      candidates: [astraHigh, neonHigh],
       reason: "Explicit @ai-review opus override"
-    };
+    });
   }
-  if (trigger.forcedModel === "neon" && hasGeminiKey) {
-    return {
-      primary: { provider: "gemini", model: neonModel, thinkingLevel: "MEDIUM" },
+  if (trigger.forcedModel === "sonnet" && sonnetTarget) {
+    return buildDecision({
+      primary: sonnetTarget,
+      candidates: [astraMed, neonMed],
+      reason: "Explicit @ai-review sonnet override"
+    });
+  }
+  if (trigger.forcedModel === "astra" && astraHigh) {
+    return buildDecision({
+      primary: astraHigh,
+      candidates: [opusTarget, neonHigh],
+      reason: "Explicit @ai-review astra override"
+    });
+  }
+  if (trigger.forcedModel === "neon" && neonMed) {
+    return buildDecision({
+      primary: neonMed,
+      candidates: [astraMed, sonnetTarget],
       reason: "Explicit @ai-review neon override"
-    };
-  }
-  if (!hasAnthropicKey) {
-    const totalChanged2 = diff.addedLines + diff.deletedLines;
-    const highRiskHits2 = isHighRiskDiff(diff.changedFiles, config.highRiskPatterns);
-    const thinkingLevel = highRiskHits2.length > 0 || totalChanged2 >= config.largePrThreshold ? "HIGH" : diff.mode === "incremental" ? "MEDIUM" : "LOW";
-    return {
-      primary: { provider: "gemini", model: neonModel, thinkingLevel },
-      reason: `Gemini-only mode (thinking=${thinkingLevel})`
-    };
-  }
-  if (!hasGeminiKey) {
-    return {
-      primary: { provider: "anthropic", model: opusModel },
-      reason: "Anthropic-only mode"
-    };
+    });
   }
   if (diff.mode === "incremental") {
-    return {
-      primary: { provider: "gemini", model: neonModel, thinkingLevel: "MEDIUM" },
-      reason: `Incremental diff since ${diff.previousReviewedSha?.slice(0, 7)} routed to Neon`
-    };
+    if (neonMed) {
+      return buildDecision({
+        primary: neonMed,
+        candidates: [astraMed, sonnetTarget],
+        reason: `Incremental diff since ${diff.previousReviewedSha?.slice(0, 7)} routed to Neon`
+      });
+    }
+    if (astraMed) {
+      return buildDecision({
+        primary: astraMed,
+        candidates: [sonnetTarget],
+        reason: `Incremental diff since ${diff.previousReviewedSha?.slice(0, 7)} routed to Astra`
+      });
+    }
+    return buildDecision({
+      primary: sonnetTarget ?? opusTarget,
+      candidates: [],
+      reason: "Incremental diff routed to Anthropic"
+    });
   }
   const totalChanged = diff.addedLines + diff.deletedLines;
   const highRiskHits = isHighRiskDiff(diff.changedFiles, config.highRiskPatterns);
-  if (highRiskHits.length > 0 || totalChanged >= config.largePrThreshold) {
-    const detail = highRiskHits.length > 0 ? `high-risk path (${highRiskHits[0]})` : `${totalChanged} changed lines >= ${config.largePrThreshold}`;
-    return {
-      primary: { provider: "anthropic", model: opusModel },
-      fallback: { provider: "gemini", model: neonModel, thinkingLevel: "HIGH" },
-      reason: `Initial PR with ${detail} routed to Opus (fallback: Neon HIGH)`
-    };
+  if (highRiskHits.length > 0) {
+    const detail = `high-risk path (${highRiskHits[0]})`;
+    if (enableHighRiskCrossReview && opusTarget && astraHigh) {
+      return buildDecision({
+        primary: opusTarget,
+        secondary: astraHigh,
+        candidates: [neonHigh],
+        reason: `High-risk PR (${detail}) routed to parallel cross-review (Opus 5.6 \xD7 GPT-6.3 Astra)`
+      });
+    }
+    if (opusTarget) {
+      return buildDecision({
+        primary: opusTarget,
+        candidates: [astraHigh, neonHigh],
+        reason: `Initial PR with ${detail} routed to Opus`
+      });
+    }
+    if (astraHigh) {
+      return buildDecision({
+        primary: astraHigh,
+        candidates: [neonHigh],
+        reason: `Initial PR with ${detail} routed to Astra HIGH`
+      });
+    }
+    return buildDecision({
+      primary: neonHigh,
+      candidates: [],
+      reason: "Gemini-only mode (thinking=HIGH)"
+    });
   }
-  return {
-    primary: { provider: "gemini", model: neonModel, thinkingLevel: "LOW" },
-    reason: `Small low-risk PR (${totalChanged} lines) routed to Neon LOW`
-  };
+  if (totalChanged >= config.largePrThreshold) {
+    const detail = `${totalChanged} changed lines >= ${config.largePrThreshold}`;
+    if (opusTarget) {
+      return buildDecision({
+        primary: opusTarget,
+        candidates: [astraHigh, neonHigh],
+        reason: `Initial large PR (${detail}) routed to Opus`
+      });
+    }
+    if (astraHigh) {
+      return buildDecision({
+        primary: astraHigh,
+        candidates: [neonHigh],
+        reason: `Initial large PR (${detail}) routed to Astra HIGH`
+      });
+    }
+    return buildDecision({
+      primary: neonHigh,
+      candidates: [],
+      reason: "Gemini-only mode (thinking=HIGH)"
+    });
+  }
+  const mediumThreshold = Math.min(50, Math.floor(config.largePrThreshold / 2));
+  if (totalChanged >= mediumThreshold && astraMed) {
+    return buildDecision({
+      primary: astraMed,
+      candidates: [sonnetTarget, neonMed],
+      reason: `Medium initial PR (${totalChanged} lines) routed to GPT-6.3 Astra`
+    });
+  }
+  if (neonLow) {
+    return buildDecision({
+      primary: neonLow,
+      candidates: [astraMed, sonnetTarget],
+      reason: `Small low-risk PR (${totalChanged} lines) routed to Neon LOW`
+    });
+  }
+  if (astraMed) {
+    return buildDecision({
+      primary: astraMed,
+      candidates: [sonnetTarget],
+      reason: `Small low-risk PR (${totalChanged} lines) routed to Astra`
+    });
+  }
+  return buildDecision({
+    primary: sonnetTarget ?? opusTarget,
+    candidates: [],
+    reason: "Anthropic-only mode"
+  });
 }
 function isFallbackEligibleError(err) {
   if (!err || typeof err !== "object") return false;
   const status = err.status;
   const message = String(err.message ?? "");
-  if (status === 402 || status === 429 || status === 529) {
+  if (status === 402 || status === 429 || status === 503 || status === 529) {
     return true;
   }
-  return /credit balance|billing|spending limit|usage limit|rate_limit|overloaded|quota/i.test(
+  return /credit balance|insufficient_quota|billing|spending limit|usage limit|rate_limit|overloaded|quota/i.test(
     message
   );
 }
@@ -1562,7 +2085,7 @@ function parseCommentCommand(body) {
   const match = body.match(/(?:^|\s)@ai-review(?:\s+([^\r\n]+))?/i);
   if (!match) return { triggered: false };
   const rest = (match[1] ?? "").toLowerCase();
-  const forcedModel = /\bopus\b/.test(rest) ? "opus" : /\bneon\b/.test(rest) ? "neon" : void 0;
+  const forcedModel = /\bcross\b/.test(rest) ? "cross" : /\bopus\b/.test(rest) ? "opus" : /\bsonnet\b/.test(rest) ? "sonnet" : /\b(astra|openai|gpt|codex)\b/.test(rest) ? "astra" : /\b(neon|gemini)\b/.test(rest) ? "neon" : void 0;
   const forcedFullDiff = /\bfull\b/.test(rest) ? true : void 0;
   return { triggered: true, forcedModel, forcedFullDiff };
 }
@@ -1649,6 +2172,7 @@ async function executeTarget(params) {
   const {
     target,
     anthropicAuth,
+    openAiAuth,
     geminiApiKey,
     systemPrompt,
     userPrompt,
@@ -1661,6 +2185,19 @@ async function executeTarget(params) {
     return runAnthropicReview({
       authHeaders: resolved.headers,
       model: target.model,
+      systemPrompt,
+      userPrompt,
+      workspaceRoot,
+      maxToolTurns
+    });
+  }
+  if (target.provider === "openai") {
+    const resolved = await resolveOpenAiAuth(openAiAuth);
+    console.log(`[ai-review] Authenticated to OpenAI via ${resolved.mode}`);
+    return runOpenAiReview({
+      authHeaders: resolved.headers,
+      model: target.model,
+      reasoningEffort: target.reasoningEffort ?? "medium",
       systemPrompt,
       userPrompt,
       workspaceRoot,
@@ -1714,16 +2251,21 @@ async function main() {
   }
   const anthropicAuth = parseAnthropicAuthFromEnv();
   const hasAnthropic = hasAnthropicAuthConfigured(anthropicAuth);
+  const openAiAuth = parseOpenAiAuthFromEnv();
+  const hasOpenAi = hasOpenAiAuthConfigured(openAiAuth);
   const geminiApiKey = (process.env.GEMINI_API_KEY || "").trim();
-  const opusModel = (process.env.AI_REVIEW_OPUS_MODEL || "claude-opus-5-5").trim();
+  const opusModel = (process.env.AI_REVIEW_OPUS_MODEL || "claude-opus-5-6").trim();
+  const sonnetModel = (process.env.AI_REVIEW_SONNET_MODEL || "claude-sonnet-5-6").trim();
+  const astraModel = (process.env.AI_REVIEW_ASTRA_MODEL || "gpt-6.3-astra").trim();
   const neonModel = (process.env.AI_REVIEW_NEON_MODEL || "gemini-4-neon").trim();
+  const enableHighRiskCrossReview = (process.env.AI_REVIEW_CROSS_HIGH_RISK ?? "true").trim().toLowerCase() !== "false";
   const largePrThreshold = Number.parseInt(process.env.AI_REVIEW_LARGE_PR_THRESHOLD || "120", 10) || 120;
   const maxToolTurns = Number.parseInt(process.env.AI_REVIEW_MAX_TOOL_TURNS || "4", 10) || 4;
   const language = (process.env.AI_REVIEW_LANGUAGE || "").trim() || void 0;
   const dryRun = (process.env.AI_REVIEW_DRY_RUN || "").toLowerCase() === "true";
-  if (!dryRun && !hasAnthropic && !geminiApiKey) {
+  if (!dryRun && !hasAnthropic && !hasOpenAi && !geminiApiKey) {
     console.log(
-      "[ai-review] Neither Anthropic (WIF or API key) nor GEMINI_API_KEY is configured; skipping."
+      "[ai-review] None of Anthropic (WIF/key), OpenAI (WIF/key), or GEMINI_API_KEY is configured; skipping."
     );
     return;
   }
@@ -1750,12 +2292,17 @@ async function main() {
   }
   const route = decideModelRoute(trigger, diff, config, {
     opusModel,
+    sonnetModel,
+    astraModel,
     neonModel,
     hasAnthropicKey: dryRun ? true : hasAnthropic,
-    hasGeminiKey: dryRun ? true : Boolean(geminiApiKey)
+    hasOpenAiKey: dryRun ? true : hasOpenAi,
+    hasGeminiKey: dryRun ? true : Boolean(geminiApiKey),
+    enableHighRiskCrossReview
   });
+  const routeSummary = route.secondary ? `${route.primary.provider}:${route.primary.model} x ${route.secondary.provider}:${route.secondary.model}` : `${route.primary.provider}:${route.primary.model}`;
   console.log(
-    `[ai-review] PR #${trigger.prNumber} mode=${diff.mode} files=${diff.changedFiles.length} (+${diff.addedLines}/-${diff.deletedLines}) route=${route.primary.provider}:${route.primary.model} (${route.reason})`
+    `[ai-review] PR #${trigger.prNumber} mode=${diff.mode} files=${diff.changedFiles.length} (+${diff.addedLines}/-${diff.deletedLines}) route=${routeSummary} (${route.reason})`
   );
   if (dryRun) {
     console.log(
@@ -1784,42 +2331,77 @@ async function main() {
     diff,
     unresolvedThreads: prevState.unresolvedThreads
   });
+  const execCommon = {
+    anthropicAuth,
+    openAiAuth,
+    geminiApiKey,
+    systemPrompt,
+    userPrompt,
+    workspaceRoot,
+    maxToolTurns
+  };
   let runResult;
-  try {
-    runResult = await executeTarget({
-      target: route.primary,
-      anthropicAuth,
-      geminiApiKey,
-      systemPrompt,
-      userPrompt,
-      workspaceRoot,
-      maxToolTurns
-    });
-  } catch (err) {
-    if (route.fallback && isFallbackEligibleError(err)) {
-      const reason = err.message.slice(0, 120);
+  if (route.secondary) {
+    const [pSettled, sSettled] = await Promise.allSettled([
+      executeTarget({ ...execCommon, target: route.primary }),
+      executeTarget({ ...execCommon, target: route.secondary })
+    ]);
+    if (pSettled.status === "fulfilled" && sSettled.status === "fulfilled") {
+      runResult = mergeCrossReviewResults(pSettled.value, sSettled.value);
+    } else if (pSettled.status === "fulfilled" && sSettled.status === "rejected") {
       console.warn(
-        `[ai-review] Primary ${route.primary.model} hit limit/error (${reason}); falling back to ${route.fallback.model} (${route.fallback.thinkingLevel}).`
+        `[ai-review] Secondary ${route.secondary.model} failed (${sSettled.reason?.message?.slice(0, 120)}); publishing primary ${route.primary.model} result.`
       );
-      const fallbackResult = await executeTarget({
-        target: route.fallback,
-        anthropicAuth,
-        geminiApiKey,
-        systemPrompt,
-        userPrompt,
-        workspaceRoot,
-        maxToolTurns
-      });
+      runResult = pSettled.value;
+    } else if (sSettled.status === "fulfilled" && pSettled.status === "rejected") {
+      console.warn(
+        `[ai-review] Primary ${route.primary.model} failed (${pSettled.reason?.message?.slice(0, 120)}); publishing secondary ${route.secondary.model} result.`
+      );
       runResult = {
-        ...fallbackResult,
+        ...sSettled.value,
         fallbackFrom: {
           provider: route.primary.provider,
           model: route.primary.model,
-          reason: "Anthropic credit/rate cap"
+          reason: `${route.primary.provider} unavailable`
         }
       };
-    } else {
-      throw err;
+    } else if (pSettled.status === "rejected") {
+      const err = pSettled.reason;
+      if (!isFallbackEligibleError(err) && !isFallbackEligibleError(sSettled.reason)) {
+        throw err;
+      }
+    }
+  }
+  if (!runResult) {
+    const chain = route.secondary ? route.fallbacks : [route.primary, ...route.fallbacks];
+    let firstFailure = null;
+    for (const candidate of chain) {
+      try {
+        const res = await executeTarget({ ...execCommon, target: candidate });
+        runResult = firstFailure ? {
+          ...res,
+          fallbackFrom: {
+            provider: firstFailure.target.provider,
+            model: firstFailure.target.model,
+            reason: `${firstFailure.target.provider} credit/rate cap`
+          }
+        } : res;
+        break;
+      } catch (err) {
+        if (!firstFailure) {
+          firstFailure = { target: candidate, err };
+        }
+        if (isFallbackEligibleError(err)) {
+          console.warn(
+            `[ai-review] ${candidate.model} hit limit/error (${err.message.slice(0, 120)}); trying next fallback provider...`
+          );
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (!runResult) {
+      throw firstFailure?.err ?? new Error("All configured AI review providers failed.");
     }
   }
   const payload = buildPullRequestReviewPayload({

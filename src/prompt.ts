@@ -266,18 +266,30 @@ export function estimateCostUsd(
 
   if (provider === "anthropic") {
     if (/opus/i.test(model)) {
-      inRate = 4.5;
-      cacheRate = 0.45;
-      outRate = 22.5;
+      // Claude Opus 5.6 ($4 / $20 per 1M tokens)
+      inRate = 4.0;
+      cacheRate = 0.4;
+      outRate = 20.0;
     } else if (/haiku/i.test(model)) {
       inRate = 0.8;
       cacheRate = 0.08;
       outRate = 4.0;
     } else {
-      // Sonnet default
+      // Claude Sonnet 5.6 ($2 / $10 per 1M tokens)
       inRate = 2.0;
       cacheRate = 0.2;
       outRate = 10.0;
+    }
+  } else if (provider === "openai") {
+    if (/mini|nano/i.test(model)) {
+      inRate = 0.6;
+      cacheRate = 0.15;
+      outRate = 2.4;
+    } else {
+      // GPT-6.3 Astra / frontier reasoning default
+      inRate = 3.5;
+      cacheRate = 0.35;
+      outRate = 14.0;
     }
   } else if (provider === "gemini") {
     if (/hydrogen|flash/i.test(model)) {

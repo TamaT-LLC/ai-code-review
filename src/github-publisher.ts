@@ -323,9 +323,13 @@ export function buildPullRequestReviewPayload(params: {
     );
   }
 
-  const modelBadge = run.thinkingLevel
-    ? `\`${run.model}\` (thinking: \`${run.thinkingLevel}\`)`
-    : `\`${run.model}\``;
+  const modelBadge = run.secondaryModels?.length
+    ? `\`${run.model}\` × ${run.secondaryModels.map((m) => `\`${m}\``).join(" × ")}`
+    : run.thinkingLevel
+      ? `\`${run.model}\` (thinking: \`${run.thinkingLevel}\`)`
+      : run.reasoningEffort
+        ? `\`${run.model}\` (reasoning: \`${run.reasoningEffort}\`)`
+        : `\`${run.model}\``;
 
   const fallbackNote = run.fallbackFrom
     ? ` | ⚠️ Fallback from \`${run.fallbackFrom.model}\` (${run.fallbackFrom.reason})`
@@ -334,7 +338,7 @@ export function buildPullRequestReviewPayload(params: {
   lines.push(
     "",
     "---",
-    `<sub>Model: ${modelBadge} | Route: ${routeReason}${fallbackNote} | Tool turns: ${run.toolTurnsUsed} | Tokens: in ${usage.inputTokens.toLocaleString()} (cached ${usage.cachedInputTokens.toLocaleString()}) / out ${usage.outputTokens.toLocaleString()} | Est. credit: ~$${usage.estimatedCostUsd.toFixed(4)} | Comment \`@ai-review opus\` or \`@ai-review full\` to re-run</sub>`,
+    `<sub>Model: ${modelBadge} | Route: ${routeReason}${fallbackNote} | Tool turns: ${run.toolTurnsUsed} | Tokens: in ${usage.inputTokens.toLocaleString()} (cached ${usage.cachedInputTokens.toLocaleString()}) / out ${usage.outputTokens.toLocaleString()} | Est. credit: ~$${usage.estimatedCostUsd.toFixed(4)} | Comment \`@ai-review cross\`, \`@ai-review opus\`, \`@ai-review astra\`, or \`@ai-review full\` to re-run</sub>`,
     formatReviewedShaMarker(trigger.headSha)
   );
 
