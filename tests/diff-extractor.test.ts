@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import { parseExcludeGlobsFromYaml } from "../src/config-loader.ts";
 import {
   annotateUnifiedDiffWithRightLines,
+  extractDiffFromGit,
   extractLastReviewedSha,
   filterUnifiedDiff,
   formatReviewedShaMarker,
@@ -97,4 +102,59 @@ test("annotateUnifiedDiffWithRightLines prefixes added/context lines with exact 
   assert.ok(annotated.includes("DEL   | -const b = 2;"));
   assert.ok(annotated.includes("R21   | +const b = 3;"));
   assert.ok(annotated.includes("R22   | +const c = 4;"));
+});
+
+test("extractDiffFromGit falls back to baseSha...headSha after rebase onto main so upstream main commits never leak into diff", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ai-review-rebase-"));
+  try {
+    execFileSync("git", ["init", "-b", "main"], { cwd: tmpDir });
+    execFileSync("git", ["config", "user.email", "test@tamat.jp"], { cwd: tmpDir });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: tmpDir });
+
+    fs.writeFileSync(path.join(tmpDir, "app.ts"), "export const app = 1;\n");
+    execFileSync("git", ["add", "."], { cwd: tmpDir });
+    execFileSync("git", ["commit", "-m", "initial"], { cwd: tmpDir });
+
+    // Create feature branch and initial reviewed commit
+    execFileSync("git", ["checkout", "-b", "feat/branch"], { cwd: tmpDir });
+    fs.writeFileSync(path.join(tmpDir, "feature.ts"), "export const feat = 'v1';\n");
+    execFileSync("git", ["add", "."], { cwd: tmpDir });
+    execFileSync("git", ["commit", "-m", "feat v1"], { cwd: tmpDir });
+    const prevReviewedSha = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: tmpDir,
+      encoding: "utf8",
+    }).trim();
+
+    // Advance main with an unrelated commit
+    execFileSync("git", ["checkout", "main"], { cwd: tmpDir });
+    fs.writeFileSync(path.join(tmpDir, "unrelated-main.ts"), "export const hugeMainChange = true;\n");
+    execFileSync("git", ["add", "."], { cwd: tmpDir });
+    execFileSync("git", ["commit", "-m", "unrelated main commit"], { cwd: tmpDir });
+    const newMainSha = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: tmpDir,
+      encoding: "utf8",
+    }).trim();
+
+    // Rebase feature branch onto new main
+    execFileSync("git", ["checkout", "feat/branch"], { cwd: tmpDir });
+    execFileSync("git", ["rebase", "main"], { cwd: tmpDir });
+    const rebasedHeadSha = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: tmpDir,
+      encoding: "utf8",
+    }).trim();
+
+    const extracted = extractDiffFromGit({
+      workspaceRoot: tmpDir,
+      baseSha: newMainSha,
+      headSha: rebasedHeadSha,
+      previousReviewedSha: prevReviewedSha,
+      excludeGlobs: [],
+    });
+
+    assert.equal(extracted.mode, "full");
+    assert.deepEqual(extracted.changedFiles, ["feature.ts"]);
+    assert.ok(!extracted.rawDiff.includes("unrelated-main.ts"));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

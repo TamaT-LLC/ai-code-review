@@ -462,6 +462,17 @@ function gitRefExists(workspaceRoot, ref) {
     return false;
   }
 }
+function isGitAncestor(workspaceRoot, ancestorRef, descendantRef) {
+  try {
+    execFileSync("git", ["merge-base", "--is-ancestor", ancestorRef, descendantRef], {
+      cwd: workspaceRoot,
+      stdio: "ignore"
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
 function ensureCommitFetched(workspaceRoot, sha) {
   if (!/^[0-9a-f]{40}$/i.test(sha) || gitRefExists(workspaceRoot, sha)) {
     return;
@@ -490,7 +501,7 @@ function extractDiffFromGit(params) {
   }
   let mode = "full";
   let effectiveBase = baseSha;
-  if (!forcedFullDiff && previousReviewedSha && previousReviewedSha !== headSha && gitRefExists(workspaceRoot, previousReviewedSha)) {
+  if (!forcedFullDiff && previousReviewedSha && previousReviewedSha !== headSha && gitRefExists(workspaceRoot, previousReviewedSha) && isGitAncestor(workspaceRoot, previousReviewedSha, headSha)) {
     mode = "incremental";
     effectiveBase = previousReviewedSha;
   }

@@ -258,6 +258,18 @@ function gitRefExists(workspaceRoot: string, ref: string): boolean {
   }
 }
 
+function isGitAncestor(workspaceRoot: string, ancestorRef: string, descendantRef: string): boolean {
+  try {
+    execFileSync("git", ["merge-base", "--is-ancestor", ancestorRef, descendantRef], {
+      cwd: workspaceRoot,
+      stdio: "ignore",
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function ensureCommitFetched(workspaceRoot: string, sha: string): void {
   if (!/^[0-9a-f]{40}$/i.test(sha) || gitRefExists(workspaceRoot, sha)) {
     return;
@@ -301,11 +313,16 @@ export function extractDiffFromGit(params: {
   let mode: "full" | "incremental" = "full";
   let effectiveBase = baseSha;
 
+  // Only use `previousReviewedSha..headSha` when `previousReviewedSha` is a true ancestor of `headSha`.
+  // After `git rebase main`, `previousReviewedSha` is no longer an ancestor, and `prev..head` would
+  // mistakenly include every unrelated commit merged into `main`! Falling back to `baseSha...headSha`
+  // keeps post-rebase `@ai-review` strictly scoped to this PR's own changes.
   if (
     !forcedFullDiff &&
     previousReviewedSha &&
     previousReviewedSha !== headSha &&
-    gitRefExists(workspaceRoot, previousReviewedSha)
+    gitRefExists(workspaceRoot, previousReviewedSha) &&
+    isGitAncestor(workspaceRoot, previousReviewedSha, headSha)
   ) {
     mode = "incremental";
     effectiveBase = previousReviewedSha;
