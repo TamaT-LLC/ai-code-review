@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isAuthorAllowedForAutoReview, isRepoAutoReviewEnabled } from "../src/policy.ts";
+import {
+  isAuthorAllowedForAutoReview,
+  isAutoReviewOnPushEnabled,
+  isRepoAutoReviewEnabled,
+  isWipOrDraftTitle,
+} from "../src/policy.ts";
 
 test("isRepoAutoReviewEnabled defaults to true and honors false/paused values", () => {
   assert.equal(isRepoAutoReviewEnabled(undefined), true);
@@ -27,4 +32,20 @@ test("isAuthorAllowedForAutoReview handles wildcard, none, allowlist, and denyli
   // Negated denylist
   assert.equal(isAuthorAllowedForAutoReview("TakehiroT", "!guest-user"), true);
   assert.equal(isAuthorAllowedForAutoReview("guest-user", "!guest-user"), false);
+});
+
+test("isWipOrDraftTitle detects WIP/Draft/DNM prefixes while allowing normal titles", () => {
+  assert.equal(isWipOrDraftTitle("[WIP] feat: add queue"), true);
+  assert.equal(isWipOrDraftTitle("WIP: refactor server"), true);
+  assert.equal(isWipOrDraftTitle("(Draft) UI prototype"), true);
+  assert.equal(isWipOrDraftTitle("【作業中】ログイン画面"), true);
+  assert.equal(isWipOrDraftTitle("feat: wip-safe draft parser"), false);
+  assert.equal(isWipOrDraftTitle("feat(server): add 1-slot SQLite queue"), false);
+});
+
+test("isAutoReviewOnPushEnabled defaults to false (one-shot auto-review)", () => {
+  assert.equal(isAutoReviewOnPushEnabled(undefined), false);
+  assert.equal(isAutoReviewOnPushEnabled(""), false);
+  assert.equal(isAutoReviewOnPushEnabled("false"), false);
+  assert.equal(isAutoReviewOnPushEnabled("true"), true);
 });

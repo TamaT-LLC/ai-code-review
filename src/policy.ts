@@ -55,3 +55,30 @@ export function isAuthorAllowedForAutoReview(
   );
   return allowed.has(authorLower);
 }
+
+const WIP_OR_DRAFT_TITLE_PATTERNS: RegExp[] = [
+  /^\s*[\[(【]\s*(wip|draft|dnm|do[\s-]*not[\s-]*merge|作業中|下書き)\s*[\])】]/i,
+  /^\s*(wip|draft|dnm|do[\s-]*not[\s-]*merge|作業中)\s*[:：\-—/]/i,
+  /\bdo[\s-]*not[\s-]*merge\b/i,
+];
+
+/**
+ * Detects work-in-progress or draft PR titles even when an author or coding agent
+ * forgot to pass `--draft` to `gh pr create`.
+ */
+export function isWipOrDraftTitle(prTitle: string): boolean {
+  const trimmed = (prTitle ?? "").trim();
+  if (!trimmed) return false;
+  return WIP_OR_DRAFT_TITLE_PATTERNS.some((re) => re.test(trimmed));
+}
+
+/**
+ * Controls whether `synchronize` (follow-up push) events trigger automatic reviews.
+ * Default is `false` (one-shot auto-review on `opened` / `ready_for_review` only;
+ * follow-up reviews are triggered on demand via `@ai-review` comments).
+ * Can be re-enabled per-repo via `AI_REVIEW_AUTO_ON_PUSH=true`.
+ */
+export function isAutoReviewOnPushEnabled(rawValue: string | undefined): boolean {
+  const normalized = (rawValue ?? "").trim().toLowerCase();
+  return ["true", "1", "on", "yes", "always"].includes(normalized);
+}

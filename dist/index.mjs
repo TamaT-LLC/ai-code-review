@@ -1052,6 +1052,20 @@ function isAuthorAllowedForAutoReview(prAuthor, rawAllowedAuthors) {
   );
   return allowed.has(authorLower);
 }
+var WIP_OR_DRAFT_TITLE_PATTERNS = [
+  /^\s*[\[(【]\s*(wip|draft|dnm|do[\s-]*not[\s-]*merge|作業中|下書き)\s*[\])】]/i,
+  /^\s*(wip|draft|dnm|do[\s-]*not[\s-]*merge|作業中)\s*[:：\-—/]/i,
+  /\bdo[\s-]*not[\s-]*merge\b/i
+];
+function isWipOrDraftTitle(prTitle) {
+  const trimmed = (prTitle ?? "").trim();
+  if (!trimmed) return false;
+  return WIP_OR_DRAFT_TITLE_PATTERNS.some((re) => re.test(trimmed));
+}
+function isAutoReviewOnPushEnabled(rawValue) {
+  const normalized = (rawValue ?? "").trim().toLowerCase();
+  return ["true", "1", "on", "yes", "always"].includes(normalized);
+}
 
 // src/tools.ts
 import { execFileSync as execFileSync2 } from "node:child_process";
@@ -1534,17 +1548,21 @@ async function runGeminiReview(params) {
         parts: [{ text: systemPrompt }]
       },
       contents,
-      tools: [{ functionDeclarations: isFinalTurn ? [submitDecl] : allDeclarations }],
+      tools: [{ functionDeclarations: allDeclarations }],
       toolConfig: {
-        functionCallingConfig: {
+        functionCallingConfig: isFinalTurn ? {
+          mode: "ANY",
+          allowedFunctionNames: ["submit_review"]
+        } : {
           mode: "AUTO"
         }
       },
       generationConfig: {
         temperature: 0.2,
-        maxOutputTokens: 8192,
+        // Must comfortably exceed thinking budget on large 60+ file PRs (`thinkingLevel: HIGH`)
+        maxOutputTokens: 32768,
         thinkingConfig: {
-          thinkingLevel
+          thinkingLevel: isFinalTurn ? "LOW" : thinkingLevel
         }
       }
     };
@@ -1623,6 +1641,49 @@ async function runGeminiReview(params) {
       });
     }
     contents.push({ role: "user", parts: responseParts });
+  }
+  contents.push({
+    role: "user",
+    parts: [
+      {
+        text: "Return your final structured code review immediately as a single JSON object matching the submit_review schema (`summary`, `verdict`, `walkthrough`, `findings`)."
+      }
+    ]
+  });
+  const fallbackRes = await fetch(endpoint, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-goog-api-key": apiKey
+    },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: systemPrompt }] },
+      contents,
+      generationConfig: {
+        temperature: 0.1,
+        maxOutputTokens: 16384,
+        responseMimeType: "application/json",
+        thinkingConfig: { thinkingLevel: "LOW" }
+      }
+    })
+  });
+  if (fallbackRes.ok) {
+    const fbData = await fallbackRes.json();
+    const fbUsage = fbData.usageMetadata ?? {};
+    totalInput += fbUsage.promptTokenCount ?? 0;
+    totalCached += fbUsage.cachedContentTokenCount ?? 0;
+    totalOutput += (fbUsage.candidatesTokenCount ?? 0) + (fbUsage.thoughtsTokenCount ?? 0);
+    const fbText = (fbData.candidates?.[0]?.content?.parts ?? []).filter(isNonThoughtTextPart).map((p) => p.text).join("\n");
+    if (fbText.trim()) {
+      return {
+        provider: "gemini",
+        model,
+        thinkingLevel,
+        review: normalizeReviewResult(extractJsonFromText(fbText)),
+        usage: estimateCostUsd("gemini", model, totalInput, totalCached, totalOutput),
+        toolTurnsUsed
+      };
+    }
   }
   throw new Error("Gemini review did not produce a final submit_review payload.");
 }
@@ -2082,7 +2143,7 @@ function isFallbackEligibleError(err) {
   if (status === 402 || status === 429 || status === 503 || status === 529) {
     return true;
   }
-  return /credit balance|insufficient_quota|billing|spending limit|usage limit|rate_limit|overloaded|quota/i.test(
+  return /credit balance|credit_balance_exhausted|no credits remaining|insufficient_quota|billing|spending limit|usage limit|rate_limit|overloaded|quota/i.test(
     message
   );
 }
@@ -2243,6 +2304,18 @@ async function main() {
       console.log("[ai-review] Draft PR; skipping until ready_for_review.");
       return;
     }
+    if (isWipOrDraftTitle(trigger.prTitle)) {
+      console.log(
+        `[ai-review] WIP/Draft PR title detected ('${trigger.prTitle}'); skipping automatic review.`
+      );
+      return;
+    }
+    if (trigger.action === "synchronize" && !isAutoReviewOnPushEnabled(process.env.AI_REVIEW_AUTO_ON_PUSH)) {
+      console.log(
+        "[ai-review] Follow-up push (synchronize) auto-review is disabled to conserve credits; comment '@ai-review' when ready for re-review."
+      );
+      return;
+    }
     if (isBotLogin(trigger.prAuthor)) {
       console.log(`[ai-review] Bot PR (${trigger.prAuthor}); skipping.`);
       return;
@@ -2276,9 +2349,13 @@ async function main() {
   }
   const config = loadRepoConfig(workspaceRoot, { language, largePrThreshold });
   const prevState = await fetchPreviousReviewState(ghCfg, trigger.prNumber);
-  if (trigger.eventName === "pull_request" && prevState.previousReviewedSha === trigger.headSha) {
-    console.log(`[ai-review] HEAD ${trigger.headSha.slice(0, 7)} already reviewed; skipping.`);
-    return;
+  if (trigger.eventName === "pull_request" && prevState.previousReviewedSha) {
+    if (prevState.previousReviewedSha === trigger.headSha || !isAutoReviewOnPushEnabled(process.env.AI_REVIEW_AUTO_ON_PUSH)) {
+      console.log(
+        `[ai-review] PR #${trigger.prNumber} already received automatic review at ${prevState.previousReviewedSha.slice(0, 7)}; comment '@ai-review' for on-demand re-review.`
+      );
+      return;
+    }
   }
   const diff = extractDiffFromGit({
     workspaceRoot,
@@ -2346,6 +2423,7 @@ async function main() {
     maxToolTurns
   };
   let runResult;
+  let crossFailure = null;
   if (route.secondary) {
     const [pSettled, sSettled] = await Promise.allSettled([
       executeTarget({ ...execCommon, target: route.primary }),
@@ -2372,14 +2450,16 @@ async function main() {
       };
     } else if (pSettled.status === "rejected") {
       const err = pSettled.reason;
-      if (!isFallbackEligibleError(err) && !isFallbackEligibleError(sSettled.reason)) {
+      const secErr = sSettled.reason;
+      if (!isFallbackEligibleError(err) && !isFallbackEligibleError(secErr)) {
         throw err;
       }
+      crossFailure = isFallbackEligibleError(err) ? { target: route.primary, err } : { target: route.secondary, err: secErr };
     }
   }
   if (!runResult) {
     const chain = route.secondary ? route.fallbacks : [route.primary, ...route.fallbacks];
-    let firstFailure = null;
+    let firstFailure = crossFailure;
     for (const candidate of chain) {
       try {
         const res = await executeTarget({ ...execCommon, target: candidate });
@@ -2406,6 +2486,12 @@ async function main() {
       }
     }
     if (!runResult) {
+      if (firstFailure && isFallbackEligibleError(firstFailure.err)) {
+        console.warn(
+          `::warning::[ai-review] All configured AI review providers have reached their credit/rate limits (${firstFailure.err.message.slice(0, 140)}). Skipping review gracefully without failing CI.`
+        );
+        return;
+      }
       throw firstFailure?.err ?? new Error("All configured AI review providers failed.");
     }
   }

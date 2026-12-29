@@ -104,17 +104,23 @@ export async function runGeminiReview(params: {
         parts: [{ text: systemPrompt }],
       },
       contents,
-      tools: [{ functionDeclarations: isFinalTurn ? [submitDecl] : allDeclarations }],
+      tools: [{ functionDeclarations: allDeclarations }],
       toolConfig: {
-        functionCallingConfig: {
-          mode: "AUTO",
-        },
+        functionCallingConfig: isFinalTurn
+          ? {
+              mode: "ANY",
+              allowedFunctionNames: ["submit_review"],
+            }
+          : {
+              mode: "AUTO",
+            },
       },
       generationConfig: {
         temperature: 0.2,
-        maxOutputTokens: 8192,
+        // Must comfortably exceed thinking budget on large 60+ file PRs (`thinkingLevel: HIGH`)
+        maxOutputTokens: 32768,
         thinkingConfig: {
-          thinkingLevel,
+          thinkingLevel: isFinalTurn ? "LOW" : thinkingLevel,
         },
       },
     };
@@ -207,6 +213,58 @@ export async function runGeminiReview(params: {
     }
 
     contents.push({ role: "user", parts: responseParts });
+  }
+
+  // Final safety net: if the tool loop still ended without `submit_review`, run one
+  // tool-free structured JSON synthesis pass (`responseMimeType: application/json`).
+  contents.push({
+    role: "user",
+    parts: [
+      {
+        text: "Return your final structured code review immediately as a single JSON object matching the submit_review schema (`summary`, `verdict`, `walkthrough`, `findings`).",
+      },
+    ],
+  });
+
+  const fallbackRes = await fetch(endpoint, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-goog-api-key": apiKey,
+    },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: systemPrompt }] },
+      contents,
+      generationConfig: {
+        temperature: 0.1,
+        maxOutputTokens: 16384,
+        responseMimeType: "application/json",
+        thinkingConfig: { thinkingLevel: "LOW" },
+      },
+    }),
+  });
+
+  if (fallbackRes.ok) {
+    const fbData = (await fallbackRes.json()) as GeminiResponse;
+    const fbUsage = fbData.usageMetadata ?? {};
+    totalInput += fbUsage.promptTokenCount ?? 0;
+    totalCached += fbUsage.cachedContentTokenCount ?? 0;
+    totalOutput += (fbUsage.candidatesTokenCount ?? 0) + (fbUsage.thoughtsTokenCount ?? 0);
+
+    const fbText = (fbData.candidates?.[0]?.content?.parts ?? [])
+      .filter(isNonThoughtTextPart)
+      .map((p) => p.text)
+      .join("\n");
+    if (fbText.trim()) {
+      return {
+        provider: "gemini",
+        model,
+        thinkingLevel,
+        review: normalizeReviewResult(extractJsonFromText(fbText)),
+        usage: estimateCostUsd("gemini", model, totalInput, totalCached, totalOutput),
+        toolTurnsUsed,
+      };
+    }
   }
 
   throw new Error("Gemini review did not produce a final submit_review payload.");

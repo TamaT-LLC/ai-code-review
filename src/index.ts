@@ -10,7 +10,12 @@ import {
   type GitHubClientConfig,
 } from "./github-publisher.ts";
 import { buildSystemPrompt, buildUserPrompt } from "./prompt.ts";
-import { isAuthorAllowedForAutoReview, isRepoAutoReviewEnabled } from "./policy.ts";
+import {
+  isAuthorAllowedForAutoReview,
+  isAutoReviewOnPushEnabled,
+  isRepoAutoReviewEnabled,
+  isWipOrDraftTitle,
+} from "./policy.ts";
 import { runAnthropicReview } from "./providers/anthropic.ts";
 import {
   hasAnthropicAuthConfigured,
@@ -214,8 +219,8 @@ async function main() {
     return;
   }
 
-  // Skip Draft, Bot, Paused Repo, or Filtered Author PRs on automatic triggers
-  // (Manual `@ai-review` comments from Org members remain active even when auto-review is paused)
+  // Skip Draft, WIP title, follow-up push (`synchronize`), Bot, Paused Repo, or Filtered Author PRs on automatic triggers
+  // (Manual `@ai-review` comments from Org members remain active anytime)
   if (trigger.eventName === "pull_request") {
     if (!isRepoAutoReviewEnabled(process.env.AI_REVIEW_ENABLED)) {
       console.log("[ai-review] Auto-review is paused (AI_REVIEW_ENABLED=false); skipping.");
@@ -223,6 +228,21 @@ async function main() {
     }
     if (trigger.isDraft) {
       console.log("[ai-review] Draft PR; skipping until ready_for_review.");
+      return;
+    }
+    if (isWipOrDraftTitle(trigger.prTitle)) {
+      console.log(
+        `[ai-review] WIP/Draft PR title detected ('${trigger.prTitle}'); skipping automatic review.`
+      );
+      return;
+    }
+    if (
+      trigger.action === "synchronize" &&
+      !isAutoReviewOnPushEnabled(process.env.AI_REVIEW_AUTO_ON_PUSH)
+    ) {
+      console.log(
+        "[ai-review] Follow-up push (synchronize) auto-review is disabled to conserve credits; comment '@ai-review' when ready for re-review."
+      );
       return;
     }
     if (isBotLogin(trigger.prAuthor)) {
@@ -263,13 +283,18 @@ async function main() {
   const config = loadRepoConfig(workspaceRoot, { language, largePrThreshold });
   const prevState = await fetchPreviousReviewState(ghCfg, trigger.prNumber);
 
-  // If this exact HEAD SHA was already reviewed and this isn't a manual re-run, skip
-  if (
-    trigger.eventName === "pull_request" &&
-    prevState.previousReviewedSha === trigger.headSha
-  ) {
-    console.log(`[ai-review] HEAD ${trigger.headSha.slice(0, 7)} already reviewed; skipping.`);
-    return;
+  // Enforce one-shot automatic review per PR unless AI_REVIEW_AUTO_ON_PUSH=true
+  // (Prevents duplicate full reviews if a reviewed PR is toggled to draft and back or reopened)
+  if (trigger.eventName === "pull_request" && prevState.previousReviewedSha) {
+    if (
+      prevState.previousReviewedSha === trigger.headSha ||
+      !isAutoReviewOnPushEnabled(process.env.AI_REVIEW_AUTO_ON_PUSH)
+    ) {
+      console.log(
+        `[ai-review] PR #${trigger.prNumber} already received automatic review at ${prevState.previousReviewedSha.slice(0, 7)}; comment '@ai-review' for on-demand re-review.`
+      );
+      return;
+    }
   }
 
   const diff = extractDiffFromGit({
@@ -350,6 +375,7 @@ async function main() {
   };
 
   let runResult: ProviderRunResult | undefined;
+  let crossFailure: { target: RouteTarget; err: unknown } | null = null;
 
   if (route.secondary) {
     // Parallel Cross-Model Review (e.g. Claude Opus 5.6 × GPT-6.3 Astra)
@@ -379,15 +405,19 @@ async function main() {
       };
     } else if (pSettled.status === "rejected") {
       const err = pSettled.reason;
-      if (!isFallbackEligibleError(err) && !isFallbackEligibleError((sSettled as PromiseRejectedResult).reason)) {
+      const secErr = (sSettled as PromiseRejectedResult).reason;
+      if (!isFallbackEligibleError(err) && !isFallbackEligibleError(secErr)) {
         throw err;
       }
+      crossFailure = isFallbackEligibleError(err)
+        ? { target: route.primary, err }
+        : { target: route.secondary, err: secErr };
     }
   }
 
   if (!runResult) {
     const chain = route.secondary ? route.fallbacks : [route.primary, ...route.fallbacks];
-    let firstFailure: { target: RouteTarget; err: unknown } | null = null;
+    let firstFailure: { target: RouteTarget; err: unknown } | null = crossFailure;
 
     for (const candidate of chain) {
       try {
@@ -418,6 +448,12 @@ async function main() {
     }
 
     if (!runResult) {
+      if (firstFailure && isFallbackEligibleError(firstFailure.err)) {
+        console.warn(
+          `::warning::[ai-review] All configured AI review providers have reached their credit/rate limits (${(firstFailure.err as Error).message.slice(0, 140)}). Skipping review gracefully without failing CI.`
+        );
+        return;
+      }
       throw (firstFailure?.err as Error) ?? new Error("All configured AI review providers failed.");
     }
   }

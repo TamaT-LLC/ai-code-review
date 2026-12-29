@@ -275,7 +275,7 @@ export function isFallbackEligibleError(err: unknown): boolean {
     return true;
   }
 
-  return /credit balance|insufficient_quota|billing|spending limit|usage limit|rate_limit|overloaded|quota/i.test(
+  return /credit balance|credit_balance_exhausted|no credits remaining|insufficient_quota|billing|spending limit|usage limit|rate_limit|overloaded|quota/i.test(
     message
   );
 }
